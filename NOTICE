@@ -1,0 +1,15 @@
+NemoChonkXe2
+Copyright 2026 The NemoChonkXe2 Authors
+
+This product includes software developed by third parties:
+
+- cpp-httplib (third_party/httplib.h), Copyright (c) Yuji Hirose, MIT License
+- nlohmann/json (third_party/json.hpp), Copyright (c) Niels Lohmann, MIT License
+- stb_image (third_party/stb_image.h), Sean Barrett, public domain / MIT License
+
+Reference implementations consulted (no code copied):
+- llama.cpp PR #35028 (NemoChonk support), MIT License
+- github.com/mistral/Mistral5-NemoChonk-Preview (vLLM fork), Apache License 2.0
+
+This project is not affiliated with, endorsed by, or sponsored by Mistral AI or Intel.
+Model weights are not included; they are subject to their own license terms.

@@ -1,0 +1,54 @@
+Here is a technical document:
+
+## Model Architecture (verified)
+**Global:** dim 3072, 72 sublayers grouped into **40 blocks**, vocab 262,144 (Tekken `tekken.json`), untied embeddings, max context 1,048,576, RMSNorm eps 1e-5, **logits computed in FP32**. 95.2B params = text trunk excluding vision (~1.67B) and MTP (~3.4B). Active ≈ 6.7B including the embedding row.
+
+**Layer pattern** (`hybrid_layer_pattern`, 72 chars, M=GDP, *=attention, E=MoE, -=dense FFN):
+`M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`
+Split it with regex `[M*][-E]?` into 40 blocks:
+`M- M- M *E ME ME M *E ME ME ME M *E ... *E ME M- M-`
+- 32 GDP mixers and 8 attention mixers (sublayer idx 5,12,21,30,39,48,57,64).
+- 28 blocks carry a **Shortcut MoE**: 20 after GDP mixers, plus all 8 attention blocks.
+- 4 blocks carry a dense FFN (sublayer idx 1,3,69,71). 8 GDP blocks have no FFN.
+- Checkpoint naming: a block's MoE tensors live under the **mixer's** `layers.{i}` index. Dense FFN tensors live under their own `-` index.
+
+**Wide residual (3 streams, FP32): this is not a plain residual.**
+- State: `S[3][3072]`, initialized as `S_k = embed(token)` for all k.
+- Read port (per branch): `x = RMSNorm( Σ_k σ(read_logit_k)·S_k , norm_w )`.
+- Write port: `S_k = γ_k·S_k + 2σ(write_logit_k)·update`, where `γ_k = 1 − 0.1·σ(−retention_logit_k)` (max_forget 0.1). llama.cpp's `hc_*_mix` [3×3] matrix is this diagonal (its converter: "each stream keeps its own residual").
+- Final step: `logits = output · RMSNorm(Σ_k σ(wide_residual_readout_k)·S_k, norm)`, in FP32.
+- Precompute all σ() at load time. Fuse read+norm and write into small kernels.
+
+**Block forward:**
+```
+if block has MoE:  r = Read(shortcut_moe_reader, shortcut_moe_pre_norm)   # BEFORE the mixer
+x = Read(attention_connection, attention_norm)
+y = GDP(x) | SparseMQA(x)
+Write(attention_connection, y)
+if block has FFN:
+  h = Read(ffn_connection, ffn_norm)            # AFTER the mixer write
+  out = MoE(h, r) | DenseFFN(h)
+  Write(ffn_connection, out)
+```
+**Shortcut MoE consequence (key for offloading):** the router logits and routed-expert inputs depend only on `r`, which is computed *before* the mixer. Expert selection for a layer is known one mixer early, so the host fetch or CPU compute of cache misses can start before the mixer runs. No predictor is needed for this window.
+
+**MoE (28 layers + 1 in MTP):** 512 routed experts, top-10, 1 shared, latent MoE.
+- Router: `s = sigmoid(gate · r)` (gate [512,3072] BF16). Select top-10 by `s + router_biases` (FP32 bias, score space). Weights = `s_sel / Σ s_sel × 3.16` (NORMALIZED_SIGMOID, routed_scale 3.16, bias not included in the weights).
+- Routed path: `z = routed_expert_down_proj · r` (3072→768). Each expert: `w2 · act(w1 · z)` with 768→4096→768. Then `Σ w_e·expert_e(z)`, then RMSNorm(768, `routed_expert_norm`), then `routed_expert_up_proj` (768→3072).
+- Shared expert: `w2 · act(w1 · h)`, 3072→4096→3072, BF16. Uses `h`, not `r`.
+- Output = shared + latent_up(…).
+- **Activation everywhere (experts, shared, dense): `relu(16·tanh(x/16))²`.** Non-gated, no w3.
+
+**Routed expert storage (MXFP4, pre-packed):** per expert,
+- `w1.weight` U8 [4096, 384] (768 inputs, 2 FP4 E2M1 per byte) plus `w1.weight_scale` U8 [4096, 24] (E8M0 per 32).
+- `w2.weight` U8 [768, 2048] plus `w2.weight_scale` U8 [768, 128].
+- **3,342,336 B per expert.** 14,336 experts = **47.92 GB**.
+- Each token touches 28×10 experts = **~936 MB of routed weights per token**.
+- **Nibble order (verified in llama.cpp `repack_mxfp4_blocks`):** element 2i is the low nibble and 2i+1 the high nibble of byte i. Codes use the standard E2M1 table {0, .5, 1, 1.5, 2, 3, 4, 6} with bit 3 as the sign. Value = code × 2^(scale−127). In-slot layout (on disk, contiguous): w1 @0, w1_scale @1572864, w2 @1671168, w2_scale @3244032.
+
+**GDP mixer (32 layers), Gated DeltaProduct with 3 Householder steps:**
+- Heads: 24 qk heads (d_k = 128) and 24 v heads (d_v = 64).
+- Projections (all BF16, *no* qscale): `wq` 3072→3072, `wk` 3072→9216 (=24×3×128), `wv` 3072→4608 (=24×3×64), `w_beta` 3072→72, `w_decay` 3072→24, `wo_gate` 3072→1536, `wo` 1536→3072.
+- Causal depthwise conv1d (kernel 4) over the q/k/v channels (16,896 channels), then SiLU.
+- q and k are L2-normalized (eps 1e-6). `β = σ(w_beta·x)`. `g = −exp(A_log) · softplus(w_decay·x + dt_bias)` (log-decay).
+- Per head, state `S` is [128×64] **FP32**. Per token: apply decay `exp(g)` onc

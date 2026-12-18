@@ -1,0 +1,25 @@
+[
+ {"messages": [{"role": "user", "content": "Hello there!"}]},
+ {"messages": [{"role": "system", "content": "You are terse."}, {"role": "user", "content": "Hi"}], "reasoning_effort": "low"},
+ {"messages": [
+   {"role": "system", "content": "You are a coding agent."},
+   {"role": "user", "content": "What's the weather in Zürich? Use the tool."},
+   {"role": "assistant", "content": "", "tool_calls": [{"id": "abc123XYZ", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Zürich\", \"unit\": \"C\"}"}}]},
+   {"role": "tool", "tool_call_id": "abc123XYZ", "content": "{\"temp\": 3, \"sky\": \"fog\"}"},
+   {"role": "assistant", "content": "It is 3 °C and foggy."},
+   {"role": "user", "content": "And Bern?"}],
+  "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Current weather <in> a city & more", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"type": "string", "enum": ["C", "F"]}}, "required": ["city"]}}},
+            {"type": "function", "function": {"name": "noop"}}],
+  "reasoning_effort": "max"},
+ {"messages": [
+   {"role": "user", "content": [{"type": "text", "text": "Describe"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}, {"type": "text", "text": "briefly."}, {"type": "text", "text": "Thanks"}]},
+   {"role": "assistant", "reasoning_content": "Let me look.", "content": "A cat."},
+   {"role": "user", "content": "First"}, {"role": "user", "content": "Second"}]},
+ {"messages": [
+   {"role": "user", "content": "Two calls"},
+   {"role": "assistant", "content": null, "tool_calls": [{"id": "id1", "type": "function", "function": {"name": "a", "arguments": {"x": 1, "y": [true, null, 2.5]}}}, {"id": "id2", "type": "function", "function": {"name": "b", "arguments": "{}"}}]},
+   {"role": "tool", "tool_call_id": "id2", "content": "B"}, {"role": "tool", "tool_call_id": "id1", "content": "A"}, {"role": "tool", "content": "orphan"},
+   {"role": "assistant", "content": "done", "prefix": true}],
+  "json_schema": {"type": "object", "properties": {"answer": {"type": "string"}}}},
+ {"messages": [{"role": "assistant", "content": [{"type": "thinking", "thinking": "hmm", "closed": false}]}]}
+]

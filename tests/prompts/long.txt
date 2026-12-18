@@ -1,0 +1,142 @@
+Here is a technical document:
+
+## Model Architecture (verified)
+**Global:** dim 3072, 72 sublayers grouped into **40 blocks**, vocab 262,144 (Tekken `tekken.json`), untied embeddings, max context 1,048,576, RMSNorm eps 1e-5, **logits computed in FP32**. 95.2B params = text trunk excluding vision (~1.67B) and MTP (~3.4B). Active ≈ 6.7B including the embedding row.
+
+**Layer pattern** (`hybrid_layer_pattern`, 72 chars, M=GDP, *=attention, E=MoE, -=dense FFN):
+`M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`
+Split it with regex `[M*][-E]?` into 40 blocks:
+`M- M- M *E ME ME M *E ME ME ME M *E ... *E ME M- M-`
+- 32 GDP mixers and 8 attention mixers (sublayer idx 5,12,21,30,39,48,57,64).
+- 28 blocks carry a **Shortcut MoE**: 20 after GDP mixers, plus all 8 attention blocks.
+- 4 blocks carry a dense FFN (sublayer idx 1,3,69,71). 8 GDP blocks have no FFN.
+- Checkpoint naming: a block's MoE tensors live under the **mixer's** `layers.{i}` index. Dense FFN tensors live under their own `-` index.
+
+**Wide residual (3 streams, FP32): this is not a plain residual.**
+- State: `S[3][3072]`, initialized as `S_k = embed(token)` for all k.
+- Read port (per branch): `x = RMSNorm( Σ_k σ(read_logit_k)·S_k , norm_w )`.
+- Write port: `S_k = γ_k·S_k + 2σ(write_logit_k)·update`, where `γ_k = 1 − 0.1·σ(−retention_logit_k)` (max_forget 0.1). llama.cpp's `hc_*_mix` [3×3] matrix is this diagonal (its converter: "each stream keeps its own residual").
+- Final step: `logits = output · RMSNorm(Σ_k σ(wide_residual_readout_k)·S_k, norm)`, in FP32.
+- Precompute all σ() at load time. Fuse read+norm and write into small kernels.
+
+**Block forward:**
+```
+if block has MoE:  r = Read(shortcut_moe_reader, shortcut_moe_pre_norm)   # BEFORE the mixer
+x = Read(attention_connection, attention_norm)
+y = GDP(x) | SparseMQA(x)
+Write(attention_connection, y)
+if block has FFN:
+  h = Read(ffn_connection, ffn_norm)            # AFTER the mixer write
+  out = MoE(h, r) | DenseFFN(h)
+  Write(ffn_connection, out)
+```
+**Shortcut MoE consequence (key for offloading):** the router logits and routed-expert inputs depend only on `r`, which is computed *before* the mixer. Expert selection for a layer is known one mixer early, so the host fetch or CPU compute of cache misses can start before the mixer runs. No predictor is needed for this window.
+
+**MoE (28 layers + 1 in MTP):** 512 routed experts, top-10, 1 shared, latent MoE.
+- Router: `s = sigmoid(gate · r)` (gate [512,3072] BF16). Select top-10 by `s + router_biases` (FP32 bias, score space). Weights = `s_sel / Σ s_sel × 3.16` (NORMALIZED_SIGMOID, routed_scale 3.16, bias not included in the weights).
+- Routed path: `z = routed_expert_down_proj · r` (3072→768). Each expert: `w2 · act(w1 · z)` with 768→4096→768. Then `Σ w_e·expert_e(z)`, then RMSNorm(768, `routed_expert_norm`), then `routed_expert_up_proj` (768→3072).
+- Shared expert: `w2 · act(w1 · h)`, 3072→4096→3072, BF16. Uses `h`, not `r`.
+- Output = shared + latent_up(…).
+- **Activation everywhere (experts, shared, dense): `relu(16·tanh(x/16))²`.** Non-gated, no w3.
+
+**Routed expert storage (MXFP4, pre-packed):** per expert,
+- `w1.weight` U8 [4096, 384] (768 inputs, 2 FP4 E2M1 per byte) plus `w1.weight_scale` U8 [4096, 24] (E8M0 per 32).
+- `w2.weight` U8 [768, 2048] plus `w2.weight_scale` U8 [768, 128].
+- **3,342,336 B per expert.** 14,336 experts = **47.92 GB**.
+- Each token touches 28×10 experts = **~936 MB of routed weights per token**.
+- **Nibble order (verified in llama.cpp `repack_mxfp4_blocks`):** element 2i is the low nibble and 2i+1 the high nibble of byte i. Codes use the standard E2M1 table {0, .5, 1, 1.5, 2, 3, 4, 6} with bit 3 as the sign. Value = code × 2^(scale−127). In-slot layout (on disk, contiguous): w1 @0, w1_scale @1572864, w2 @1671168, w2_scale @3244032.
+
+**GDP mixer (32 layers), Gated DeltaProduct with 3 Householder steps:**
+- Heads: 24 qk heads (d_k = 128) and 24 v heads (d_v = 64).
+- Projections (all BF16, *no* qscale): `wq` 3072→3072, `wk` 3072→9216 (=24×3×128), `wv` 3072→4608 (=24×3×64), `w_beta` 3072→72, `w_decay` 3072→24, `wo_gate` 3072→1536, `wo` 1536→3072.
+- Causal depthwise conv1d (kernel 4) over the q/k/v channels (16,896 channels), then SiLU.
+- q and k are L2-normalized (eps 1e-6). `β = σ(w_beta·x)`. `g = −exp(A_log) · softplus(w_decay·x + dt_bias)` (log-decay).
+- Per head, state `S` is [128×64] **FP32**. Per token: apply decay `exp(g)` once (on the first step), then 3 delta-rule updates with (k_j, v_j, β_j), then read `o = Sᵀq` after the last step. q is scaled by 128^-0.5 after L2 norm (verified: vLLM `gdp_recur.py` `HEAD_K**-0.5`, ggml `1/sqrt(S_v)` with v padded to 128). `gdp.decay.lower_bound` is null, so there is no g clamp. Softplus threshold 20.
+- Output: `o ⊙ silu(wo_gate·x)`, then per-head RMSNorm(64) × `o_norm`, then `wo`.
+- Checkpoint k/v/β/conv channel order is (head, householder, d) (verified in llama.cpp `_reorder_updates`, which permutes it to (householder, head, d)). **The engine keeps the checkpoint order** (`src/model/gdp_layout.hpp`: fused projection q|k|v|β|decay|gate = 18,528 rows). Gated RMSNorm eps 1e-5, `norm_before_gate=False`, group size 64.
+- **Per-layer state:** 24×128×64×4 B = 768 KiB, plus a conv tail of 3×16,896 BF16 ≈ 99 KiB. 32 layers ≈ **28 MB total**, constant in context length.
+
+**Sparse MQA attention (8 layers), DSA-style:**
+- 16 q heads and **1 KV head**, head_dim 256. **NoPE: no RoPE at all.** Scale 1/√256. `wq` 3072→4096, `wk`/`wv` 3072→256, `wo` 4096→3072.
+- Lightning indexer (4 heads × 128):
+  - `k_idx = LayerNorm(wk_idx·x)` with bias.
+  - `q_idx = wq_b · LayerNorm(x)` with bias.
+  - `w = weights_proj·x / √512`.
+  - `score_t = Σ_h w_h·ReLU(q_h·k_t)`, causal. ReLU confirmed.
+- If context ≤ 2048, attend densely. Otherwise attend only to the **top-2048** keys.
+- Every attention layer has its own indexer.
+- **KV per token per layer:** K 256 + V 256 + indexer-K 128.
+  - FP8 cache (reference default): ~644 B per layer, **~5.0 KiB/token** total. That is 1.3 GB at 256K and 5.3 GB at 1M.
+  - BF16: 10 KiB/token.
+- **Long context cost:** decode attention reads only 2048 KV rows, but the indexer scans *all* keys (128 B/token/layer). At 1M context that is ~1 GB read per token, so the indexer scan becomes the long-context bottleneck. Keep indexer keys in FP8.
+
+**MTP head (depth 3, 1 layer):** a `*E` shortcut block outside the wide residual. Weights: `mtp_linear` (6144→3072, concat of RMSNorm(emb), RMSNorm(h)), its own MXFP4 experts (512 of them, 1.7 GB), and attention with a BF16 KV cache. 1.88 GB total. Phase 5.
+
+**Dense projections dtype:** attention, shared-expert and dense-FFN weights are stored **BF16** with F32 `qscale_weight` (1×32 blocks, power-of-2/UE8M0). These are the scales vLLM uses to quantize *online* to FP8 E4M3 with dynamic FP8 activations. The BF16 values are **not** exactly FP8 on that grid (I tested this; only 6% of values are exact), so any 8-bit repack is lossy. However, the reference itself runs at that precision. GDP weights, routers, latent projections, embeddings and LM head are plain BF16.
+
+## Size & Bandwidth Budget
+| Group | BF16 as stored | W8 (Q8_0/FP8) |
+|---|---|---|
+| GDP mixers (32) | 3.95 GB | ~2.1 GB |
+| Attention + indexers (8) | 0.46 GB | ~0.25 GB |
+| Shared experts (28) | 1.41 GB | ~0.75 GB |
+| Router + latent up/down (28) | 0.35 GB | keep BF16 |
+| Dense FFN (4) | 0.60 GB | ~0.32 GB |
+| LM head | 1.61 GB | ~0.86 GB |
+| **Read per token on GPU** | **~8.4 GB** | **~4.6 GB** |
+| Token embeddings (lookup only, keep on host) | 1.61 GB | – |
+| Routed experts (MXFP4) | 47.92 GB total, ~0.94 GB touched/token | – |
+| Vision tower (BF16, VRAM) | 3.34 GB | ~1.8 GB |
+| MTP: dense part (VRAM) / experts (host, 512 × 3.34 MB) | 0.17 / 1.71 GB | – |
+
+**Hardware** (from Intel datasheets for G31; the G21 figures are from memory, so confirm them with the Phase 1 probe):
+| Card | Die | Xe-cores | VRAM | BW | PCIe |
+|---|---|---|---|---|---|
+| Arc Pro B50 | G21 | 16 | 16 GB | ~224 GB/s | 5.0 x8 |
+| Arc Pro B60 | G21 | 20 | 24 GB | ~456 GB/s | 5.0 x8 |
+| Arc Pro B65 | G31 | 20 | 32 GB | 608 GB/s | 5.0 x16 |
+| Arc Pro B70 | G31 | 32 | 32 GB | 608 GB/s | 5.0 x16 |
+
+**Decode floor per token** (dense-weight reads only, at 100% bandwidth):
+- BF16: B70/B65 13.8 ms, B60 18.4 ms, B50 37.5 ms.
+- W8: B70/B65 7.6 ms, B60 10.1 ms, B50 20.5 ms.
+
+**Conclusion:** the BF16→W8 dense repack is the single biggest decode win. It is lossy, so gate it on parity (see Verification).
+
+**Cold-expert paths, per token if every routed expert missed (0.94 GB):**
+- PCIe 5.0 x16 (~50 GB/s practical): ~19 ms. PCIe 5.0 x8 (~25 GB/s): ~37 ms.
+- CPU compute instead: send the 768-float latent (~3 KB) to the CPU and compute at host DRAM bandwidth. Dual-channel DDR5 (~80 GB/s): ~12 ms. 8–12-channel workstation: 3–5 ms.
+
+**Overlap window:** on a B70 one GDP mixer plus the shared expert take ~0.3 ms, which covers ~8 MB of PCIe x8 traffic (2–3 expert misses per layer). Cache hit rate decides throughput.
+
+**VRAM expert cache capacity (default offload, 1 GPU, W8 dense + vision + MTP dense ≈ 8.3 GB, FP8 KV at 256K ≈ 1.3 GB, ~1.5 GB state/workspace/driver):**
+- B70/B65: ~21 GB, ~43% of trunk experts.
+- B60: ~13 GB, ~27%.
+- B50: ~5 GB, ~10%.
+- **2× B70:** ~52 GB of cache before KV. Most experts hit in VRAM, and the KV budget scales up to 1M context by shrinking the cache, not the context.
+- The planner (`nemo_plan`) computes this exactly for the detected cards and flags.
+
+**`--full-vram` (2× 32 GB):** fits at 256K context with vision + MTP (~1–2 GB slack per card). At 1M context it fails by ~2.5 GB, and it leaves no room for prefill workspaces. That's why it stays opt-in. Because the default offload policy already reaches ~100% cache coverage on 2× B70 at 256K, the practical difference is small.
+
+**Host RAM:** 47.9 GB of pinned experts. 64 GB minimum, 96–128 GB recommended. Raise `ulimit -l` and check the per-allocation limits of `malloc_host`. Load the safetensors directly into `malloc_host` buffers with `pread`; do not mmap-then-copy, which needs 2× peak RAM.
+
+## Dev Host (measured 2026-12-17 after the driver-update reboot; `results/probe-*.txt`)
+- AMD Ryzen 9 9900X (12C/24T, Zen 5, AVX-512 F/BW/VL/VNNI/BF16, no AMX), 118.7 GiB DDR5, ASUS ProArt B850-CREATOR, Ubuntu 26.04, kernel 7.0.0-48, `xe` driver.
+- 2× Arc Pro B70 (BMG-G31, PCI 03:00.0 and 08:00.0, each on its own CPU root port) plus an AMD iGPU for the display (`xe.probe_display=0`). Each reports 31.89 GiB VRAM (31.21 GiB free when idle), 32 Xe-cores / 256 EUs, 128 KiB SLM per work-group, sub-groups 16 and 32. The driver reports "64-bit bus", which is wrong (the card is 256-bit).
+- **Measured by `nemo_probe`:**
+  - **VRAM read:** 600 GB/s (kernel, 16 B loads; 99% of peak). D2D memcpy: 535 GB/s moved.
+  - **PCIe: 14.3 GB/s H2D/D2H per card** (Gen4 x8: the slot link trains at 16 GT/s x8, and the card's upstream port caps at 16 GT/s). 28.6 GB/s aggregate across both cards (separate root ports).
+  - One expert (3.34 MB) H2D: 234 µs on the device, 254 µs including submit. Zero-copy kernel read of `malloc_host`: 14.3 GB/s.
+  - **Launch overhead (`nemo_launchbench`, chain of 300 small dependent kernels):** out-of-order queue + event deps + profiling 15.9 µs/kernel; **in-order queue 1.5 µs/kernel; in-order + SYCL graph replay 0.6 µs/kernel**; single submit+wait round trip 5 µs (19 µs on a profiling out-of-order queue). A token runs ~300–400 kernels, so **the decode path must use an in-order queue and record each token's forward as a SYCL graph** (`ext_oneapi_graph`); per-layer host syncs are not affordable.
+  - **Host DRAM read: ~48 GB/s** (AVX-512, flat from 1 to 24 threads). That is low for dual-channel DDR5 and suggests 4 DIMMs (2DPC) at reduced speed or EXPO off. Check the memory speed in the BIOS.
+- **Kernel results so far (`nemo_kbench`, `nemo_cpubench`; cold L2, real weights, 0 B spills in every kernel):**
+  - **BF16 GEMV (ESIMD, R4/T8):** 530–603 GB/s (87–99% of peak) on 9–1600 MB matrices; rms_rel ~1e-7 vs FP64. The LM head takes 2.67 ms.
+  - **MXFP4 expert FFN v2 (ESIMD, FP16 products, FP32 scale/accumulate), top-10 per layer:**
+    - VRAM: 81.6 µs/layer = 410 GB/s (67%), so **2.28 ms/token at 100% cache hit**; rms_rel 3.5e-4.
+    - Same kernel reading **pinned host memory zero-copy: 13.2 GB/s (92% of the PCIe link), 71 ms/token for a full miss, with no host round trip**.
+    - The v1 FP32-math kernel is exact (rms_rel 9e-7) but reaches only 272 GB/s.
+    - TODO: reach 80% of peak (decode ALU and launch tail).
+  - **CPU MXFP4 experts (AVX-512, 6 threads):** 685 µs/layer = 48.8 GB/s, so **19.2 ms/token for a full miss**; rms_rel 1.6e-7. More threads are slower, because DRAM is the limit.
+  - **W8 GEMV (Q8_0-style: int8 + FP16 scale per 32, 1.0625 B/weight, FP32 math):** 570–600 GB/s on ≥13 MB matrices (LM head 1.43 ms vs 2.67 ms BF16); small matrices (5–10 MB) are latency-bound at 11–24 µs, so fuse projections that share an input (GDP q|k|v|β|decay|gate = 60 MB BF16 / 32 MB W8). Kernel parity vs a Q8 reference is 
+
+Question: According to the document, how many routed experts does each MoE layer have, how many are selected per token, and what is the activation function? Answer briefly.
