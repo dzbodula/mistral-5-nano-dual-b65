@@ -22,6 +22,8 @@ static double now_s() { return std::chrono::duration<double>(std::chrono::steady
 int main(int argc, char** argv) {
     std::string model, jobs, out, score, ref_write, ref_read;
     int score_m = 4, samp_n = 0;
+    bool score_wide = false, both = false;
+    std::string wide_check;
     float samp_t = 1.f;
     nemo::EngineOptions opt;
     opt.tp = true;
@@ -36,6 +38,9 @@ int main(int argc, char** argv) {
         else if (a == "--out") out = next();
         else if (a == "--score") score = next();
         else if (a == "--score-m") score_m = std::stoi(next());
+        else if (a == "--wide-check") wide_check = next();
+        else if (a == "--both") both = true;
+        else if (a == "--score-wide") score_wide = true, score_m = 512;
         else if (a == "--ref-write") ref_write = next();
         else if (a == "--ref-read") ref_read = next();
         else if (a == "--samptest") samp_n = std::stoi(next());
@@ -72,6 +77,39 @@ int main(int argc, char** argv) {
         std::printf("ready coverage %.3f\n", eng.coverage());
         std::fflush(stdout);
 
+        if (!wide_check.empty()) {  // every position of each passage through the small steps and through one prompt chunk
+            std::ifstream f(wide_check);
+            std::string line;
+            double KL = 0, KLm = 0, ds = 0, dw = 0; long N = 0, AG = 0;
+            while (std::getline(f, line)) {
+                std::istringstream is(line); std::string name; is >> name; std::vector<int32_t> ids; for (int32_t t; is >> t;) ids.push_back(t);
+                std::vector<float> ref, all, r;
+                eng.reset();
+                for (size_t o = 0; o + 1 < ids.size(); o += 12) { eng.forward_rows(std::vector<int32_t>(ids.begin() + long(o), ids.begin() + long(std::min(o + 12, ids.size() - 1))), r); ref.insert(ref.end(), r.begin(), r.end()); }
+                eng.reset();
+                if (std::getenv("M5_CHECK_ROWS")) {  // the noise floor: the small steps against themselves with another step size
+                    const size_t R = size_t(std::atoi(std::getenv("M5_CHECK_ROWS")));
+                    for (size_t o = 0; o + 1 < ids.size(); o += R) { eng.forward_rows(std::vector<int32_t>(ids.begin() + long(o), ids.begin() + long(std::min(o + R, ids.size() - 1))), r); all.insert(all.end(), r.begin(), r.end()); }
+                } else eng.forward_wide(ids, all);
+                const size_t n = ids.size() - 1, V = all.size() / n;
+                double kl = 0, km = 0, ns = 0, nw = 0; long ag = 0; size_t worst = 0;
+                for (size_t m = 0; m < n; ++m) {
+                    const float *a = ref.data() + m * V, *z = all.data() + m * V;
+                    const float ma = *std::max_element(a, a + V), mz = *std::max_element(z, z + V);
+                    double Za = 0, Zz = 0; for (size_t i = 0; i < V; ++i) Za += std::exp(double(a[i] - ma)), Zz += std::exp(double(z[i] - mz));
+                    const double la = ma + std::log(Za), lz = mz + std::log(Zz);
+                    double k = 0; for (size_t i = 0; i < V; ++i) { const double lp = a[i] - la; if (lp > -27.0) k += std::exp(lp) * (lp - (z[i] - lz)); }
+                    kl += k; if (k > km) km = k, worst = m;
+                    ag += (std::max_element(a, a + V) - a) == (std::max_element(z, z + V) - z);
+                    ns += la - a[ids[m + 1]]; nw += lz - z[ids[m + 1]];
+                }
+                std::printf("WIDE %-14s n %zu ppl small %.4f wide %.4f KL %.6f max %.4f at %zu top1 same %.2f%%\n", name.c_str(), n, std::exp(ns / n), std::exp(nw / n), kl / n, km, worst, 100.0 * ag / n);
+                std::fflush(stdout);
+                KL += kl; KLm = std::max(KLm, km); ds += ns; dw += nw; N += long(n); AG += ag;
+            }
+            std::printf("SCORE wide-against-small n %ld ppl small %.4f wide %.4f KL %.6f max %.4f top1 same %.2f%%\n", N, std::exp(ds / N), std::exp(dw / N), KL / N, KLm, 100.0 * AG / N);
+        }
+
         if (!score.empty()) {
             FILE* fw = ref_write.empty() ? nullptr : std::fopen(ref_write.c_str(), "wb");
             FILE* fr = ref_read.empty() ? nullptr : std::fopen(ref_read.c_str(), "rb");
@@ -93,7 +131,8 @@ int main(int argc, char** argv) {
                 for (size_t off = 0; off + 1 < ids.size();) {
                     const int M = int(std::min<size_t>(size_t(score_m), ids.size() - 1 - off));
                     const std::vector<int32_t> c(ids.begin() + long(off), ids.begin() + long(off) + M);
-                    eng.forward_rows(c, all);
+                    if (score_wide) eng.forward_wide(std::vector<int32_t>(ids.begin() + long(off), ids.begin() + long(off) + M + 1), all);
+                    else eng.forward_rows(c, all);
                     const size_t V = all.size() / size_t(M);
                     for (int m = 0; m < M; ++m) {
                         const float* z = all.data() + size_t(m) * V;
@@ -211,6 +250,20 @@ int main(int argc, char** argv) {
                 if (!(ss >> name >> cap)) continue;
                 std::vector<int32_t> ids, gen;
                 for (int32_t t; ss >> t;) ids.push_back(t);
+                if (both) {  // the same prompt through the small steps: time and the first tokens
+                    const int old = eng.set_wide_min(1 << 30);
+                    eng.reset();
+                    const double a0 = now_s();
+                    std::vector<int32_t> g{eng.prefill(ids)};
+                    const double a1 = now_s();
+                    while (opt.mtp > 0 && int(g.size()) < std::min(cap, 64) && g.back() != 2) for (int32_t t : eng.spec_round(g.back())) g.push_back(t);
+                    eng.set_wide_min(old);
+                    eng.reset();
+                    std::vector<int32_t> h{eng.prefill(ids)};
+                    while (opt.mtp > 0 && int(h.size()) < std::min(cap, 64) && h.back() != 2) for (int32_t t : eng.spec_round(h.back())) h.push_back(t);
+                    size_t same = 0; while (same < std::min(g.size(), h.size()) && g[same] == h[same]) ++same;
+                    std::printf("job %-12s small steps: prefill_ms %.1f; same first tokens %zu of %zu\n", name.c_str(), (a1 - a0) * 1e3, same, std::min(g.size(), h.size()));
+                }
                 eng.reset();
                 const double p0 = now_s();
                 int32_t nx = eng.prefill(ids);

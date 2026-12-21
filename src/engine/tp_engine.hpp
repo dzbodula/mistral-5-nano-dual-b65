@@ -43,6 +43,11 @@ public:
     const std::vector<int32_t>& last_round() const;  // the tokens the last round verified: tn, drafts
     // Teacher-forced scoring: runs toks (M <= 12) through the multi-row path, returns [M][vocab] logits.
     void forward_rows(const std::vector<int32_t>& toks, std::vector<float>& all);
+    // The same through the prompt-reading path: toks[0..n-2] as one chunk (at most 512), logits of every row; toks[n-1] is the next token.
+    void forward_wide(const std::vector<int32_t>& toks, std::vector<float>& all);
+    // Called between the chunks of a long prompt (e.g. to wait for another program that needs the cards); return false to stop reading in chunks.
+    void set_between(std::function<bool()> f);
+    int set_wide_min(int rows);  // prompts of fewer rows use the small steps; returns the old value
     void screen_report() const;  // two-pass output head against the full W8 head, over the forward_rows calls so far
     void depth_report() const;   // time per draft step and per verify size
     const SpecStats& spec_stats() const;

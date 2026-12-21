@@ -9,8 +9,8 @@
 
 namespace nemo::kernels {
 
-// Row t, columns [c, c + 64) of v into the DPAS activation layout (ActQ8 with 16-token tiles).
-SYCL_ESIMD_FUNCTION inline void q8_put64(sycl::ext::intel::esimd::simd<float, 64> v, int8_t* qo, float* so, int c, int t) {
+// Row t, columns [c, c + 64) of v into the DPAS activation layout (ActQ8 with 16-token tiles, TT tiles per block).
+SYCL_ESIMD_FUNCTION inline void q8_put64(sycl::ext::intel::esimd::simd<float, 64> v, int8_t* qo, float* so, int c, int t, int TT = 1) {
     namespace esimd = sycl::ext::intel::esimd;
     const int kb = c / 32;
     esimd::simd<int32_t, 16> q;
@@ -26,22 +26,32 @@ SYCL_ESIMD_FUNCTION inline void q8_put64(sycl::ext::intel::esimd::simd<float, 64
         q.select<8, 1>(h * 8) = b.bit_cast_view<int32_t>().read();
     }
     esimd::simd<uint32_t, 16> off(0u, 64u);
-    esimd::scatter<int32_t, 16>(reinterpret_cast<int32_t*>(qo + size_t(kb) * 512 + t * 4), off, q);
-    esimd::simd<uint32_t, 2> os(0u, 64u);
-    esimd::scatter<float, 2>(so + size_t(kb) * 16 + t, os, sc);
+    off.select<8, 1>(8) += uint32_t(TT - 1) * 512u;
+    esimd::scatter<int32_t, 16>(reinterpret_cast<int32_t*>(qo + (size_t(kb) * TT + t / 16) * 512 + (t % 16) * 4), off, q);
+    esimd::simd<uint32_t, 2> os(0u, 64u * uint32_t(TT));
+    esimd::scatter<float, 2>(so + size_t(kb) * 16 * TT + t, os, sc);
 }
 inline void q8_desc(ActQ8& a, int M, int K) {
     a.M = M;
     a.Mpad = 16;
     a.K = K;
 }
+// W = true: any number of rows, padded to 64 (wide_prefill_esimd.hpp).
+template <bool W>
+inline int q8_desc_w(ActQ8& a, int M, int K) {
+    a.M = M;
+    a.Mpad = W ? (M + 63) / 64 * 64 : 16;
+    a.K = K;
+    return a.Mpad / 16;
+}
 
 // S_k = gamma_k S_k + w_k (u + u2) when u0 is set, then RMSNorm(sum_k r_k S_k) * nw for one or two readers, quantized into a1 / a2.
 // x10 (optional) also gets the first one as FP32.
-inline sycl::event wide_step(sycl::queue& q, float* S0, WriteCoef wc, const float* u0, int ldu, const float* u20, ReadCoef r1, const float* nw1, float* x10, ActQ8& a1,
+template <bool W = false>
+sycl::event wide_step(sycl::queue& q, float* S0, WriteCoef wc, const float* u0, int ldu, const float* u20, ReadCoef r1, const float* nw1, float* x10, ActQ8& a1,
                              bool has2, ReadCoef r2, const float* nw2, ActQ8& a2, int n, float eps, int M) {
-    q8_desc(a1, M, n);
-    if (has2) q8_desc(a2, M, n);
+    const int TTw = q8_desc_w<W>(a1, M, n);
+    if (has2) q8_desc_w<W>(a2, M, n);
     int8_t *q1 = a1.q, *q2 = a2.q;
     float *s1 = a1.s, *s2 = a2.s;
     const int WG = n / 64;  // 48 for n = 3072
@@ -75,19 +85,20 @@ inline sycl::event wide_step(sycl::queue& q, float* S0, WriteCoef wc, const floa
         p2.merge(0.f, in == 0);
         const float k1 = esimd::rsqrt(esimd::simd<float, 1>(esimd::reduce<float>(p1, std::plus<>()) / float(n) + eps))[0];
         v1 = v1 * k1 * w1;
-        q8_put64(v1, q1, s1, c, t);
+        q8_put64(v1, q1, s1, c, t, W ? TTw : 1);
         if (x10) esimd::block_store<float, 64>(x10 + size_t(t) * n + c, v1, AL);
         if (has2) {
             const float k2 = esimd::rsqrt(esimd::simd<float, 1>(esimd::reduce<float>(p2, std::plus<>()) / float(n) + eps))[0];
             v2 = v2 * k2 * w2;
-            q8_put64(v2, q2, s2, c, t);
+            q8_put64(v2, q2, s2, c, t, W ? TTw : 1);
         }
     });
 }
 
 // RMSNorm(x) * w, quantized into a (y0 optional FP32 copy). n <= 4096, a multiple of 64.
-inline sycl::event norm_q8(sycl::queue& q, const float* x0, int ldx, const float* w, float* y0, ActQ8& a, int n, float eps, int M) {
-    q8_desc(a, M, n);
+template <bool W = false>
+sycl::event norm_q8(sycl::queue& q, const float* x0, int ldx, const float* w, float* y0, ActQ8& a, int n, float eps, int M) {
+    const int TTw = q8_desc_w<W>(a, M, n);
     int8_t* qo = a.q;
     float* so = a.s;
     const int WG = n / 64;
@@ -104,14 +115,15 @@ inline sycl::event norm_q8(sycl::queue& q, const float* x0, int ldx, const float
         p.merge(0.f, in == 0);
         const float k = esimd::rsqrt(esimd::simd<float, 1>(esimd::reduce<float>(p, std::plus<>()) / float(n) + eps))[0];
         v = v * k * nw;
-        q8_put64(v, qo, so, c, t);
+        q8_put64(v, qo, so, c, t, W ? TTw : 1);
         if (y0) esimd::block_store<float, 64>(y0 + size_t(t) * n + c, v, AL);
     });
 }
 
 // relu(c tanh(x / c))^2, quantized into a. x [M][n], n a multiple of 64.
-inline sycl::event act_q8(sycl::queue& q, const float* x, int n, float clamp, ActQ8& a, int M) {
-    q8_desc(a, M, n);
+template <bool W = false>
+sycl::event act_q8(sycl::queue& q, const float* x, int n, float clamp, ActQ8& a, int M) {
+    const int TTw = q8_desc_w<W>(a, M, n);
     int8_t* qo = a.q;
     float* so = a.s;
     const int per = n / 64;
@@ -125,7 +137,7 @@ inline sycl::event act_q8(sycl::queue& q, const float* x, int n, float clamp, Ac
         esimd::simd<float, 64> e = 1.f - 2.f / (esimd::exp(esimd::simd<float, 64>(2.f * z)) + 1.f);
         s.merge(e, z > 0.3f);
         s *= clamp;
-        q8_put64(esimd::simd<float, 64>(s * s), qo, so, c, t);
+        q8_put64(esimd::simd<float, 64>(s * s), qo, so, c, t, W ? TTw : 1);
     });
 }
 

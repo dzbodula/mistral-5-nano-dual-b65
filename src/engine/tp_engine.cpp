@@ -27,6 +27,7 @@
 #include "kernels/small_ops.hpp"
 #include "kernels/sparse_mqa_decode.hpp"
 #include "kernels/tp_ops.hpp"
+#include "kernels/wide_prefill_esimd.hpp"
 #include "model/catalog.hpp"
 #include "model/gdp_layout.hpp"
 #include "model/q8.hpp"
@@ -209,6 +210,60 @@ struct TDev {
     }
 };
 
+// Buffers of one card for reading a prompt in chunks of up to P rows (kernels/wide_prefill_esimd.hpp).
+struct WBuf {
+    static constexpr int WA = 64;  // rows per attention pass
+    int P = 0;
+    float *S = nullptr, *x = nullptr, *proj = nullptr, *mix = nullptr, *u = nullptr, *u2 = nullptr, *t = nullptr, *gz = nullptr, *xn = nullptr, *qi = nullptr, *wi = nullptr;
+    int32_t* nrow = nullptr;
+    k::ActQ8 aq{}, aq2{};
+    k::WideMoe moe;
+    k::WideGdp gdp;
+    std::unique_ptr<k::MqaScratch> mqs;
+    uint64_t bytes = 0;
+    void init(TDev& d, int rows, int ctx, int E, int hmax) {
+        P = rows;
+        const uint64_t v0 = d.vram;
+        const size_t n = size_t(rows), np = size_t((rows + k::kWidePad - 1) / k::kWidePad * k::kWidePad);
+        S = d.dev<float>(n * 3 * D);
+        x = d.dev<float>(n * D);
+        proj = d.dev<float>(n * std::max(GL::kProjRows, kAttnRows));
+        mix = d.dev<float>(n * NHA * k::mqa::kD);
+        u = d.dev<float>(n * kRed);
+        u2 = d.dev<float>(n * D);
+        t = d.dev<float>(n * size_t(hmax));
+        gz = d.dev<float>(n * 1280);
+        xn = d.dev<float>(n * D);
+        qi = d.dev<float>(n * 512);
+        wi = d.dev<float>(n * 4);
+        nrow = d.dev<int32_t>(n);
+        auto act = [&](k::ActQ8& a, int K) {
+            a.q = d.dev<int8_t>(np * size_t(K));
+            a.s = d.dev<float>(np * size_t(K / 32));
+        };
+        act(aq, std::max(hmax, D));
+        act(aq2, D);
+        moe.J = k::WideMoe::jobs(rows, E);
+        moe.slice = 208;
+        moe.ids = d.dev<int32_t>(n * 16);
+        moe.gw = d.dev<float>(n * 16);
+        moe.n = d.dev<int32_t>(16);
+        moe.tok = d.dev<int32_t>(size_t(moe.J) * 16);
+        moe.pair = d.dev<int32_t>(size_t(moe.J) * 16);
+        moe.slot = d.dev<const uint8_t*>(size_t(moe.J));
+        moe.zp = d.dev<sycl::half>(size_t(moe.J) * 48 * 256);
+        moe.hp = d.dev<sycl::half>(size_t(moe.slice) * 128 * 256);
+        moe.yp = d.dev<float>(n * size_t(E) * k::kLatent);
+        gdp.P = int(np);
+        gdp.qkv = d.dev<float>(size_t(NHG) * np * k::WideGdp::kQkv);
+        gdp.sc = d.dev<float>(size_t(NHG) * np * k::WideGdp::kSc);
+        gdp.o = d.dev<float>(size_t(NHG) * np * 64);
+        mqs = std::make_unique<k::MqaScratch>(k::MqaScratch::alloc(*d.q, ctx, WA, size_t(WA) * ctx));
+        d.vram += mqs->bytes();
+        bytes = d.vram - v0;
+    }
+};
+
 struct TBlock {
     BlockSpec spec;
     int moe_ordinal = -1;
@@ -340,6 +395,15 @@ struct TpEngine::Impl {
 
     std::map<std::string, std::pair<double, size_t>> prof;
     int prof_steps = 0;
+    // Prompt reading in large chunks
+    WBuf wb[2];
+    int32_t* wide_tok = nullptr;  // [ctx + 1] host: the prompt being read
+    int wide_seq = 0;             // all-reduces so far (both cards walk the mailbox ring in step)
+    int wide_min = 24;            // fewer rows than this go through the small steps
+    std::function<bool()> between;  // called between chunks; false stops reading
+    void flush_gdp();
+    int submit_wide(int g, const int32_t* toks, int M, int base, int seq, std::vector<std::pair<const char*, sycl::event>>* evs);
+    void profile_add(std::vector<std::pair<const char*, sycl::event>>& evs);
     int32_t* un_host = nullptr;  // profile only: unique experts per block of the last step
     double un_sum = 0, un_n = 0;
 
@@ -688,6 +752,20 @@ void TpEngine::Impl::load() {
         const auto& t = ck.at("tok_embeddings.weight");
         embed_host = dv[0].host<uint16_t>(size_t(t.numel()));
         read_tensor(ck, t, embed_host);
+    }
+    {
+        const int P = std::getenv("M5_WIDE") ? std::atoi(std::getenv("M5_WIDE")) : 1024;
+        const bool ok = m5_fast() && w8 && opt.tp_w8_router && !w4_ffn && !w4_dense && use_mail && dv[0].mail_is_p2p && cfg.experts_per_tok == 10;
+        if (P >= 32 && ok) {
+            for (int g = 0; g < 2; ++g) {
+                int hmax = 4096;
+                for (auto& bp : blk[g]) hmax = std::max(hmax, bp->ffn_hidden);
+                wb[g].init(dv[g], std::min(P, opt.ctx), opt.ctx, cfg.experts_per_tok, hmax);
+            }
+            wide_tok = dv[0].host<int32_t>(size_t(opt.ctx) + 1);
+            if (std::getenv("M5_WIDE_MIN")) wide_min = std::max(3, std::atoi(std::getenv("M5_WIDE_MIN")));
+            if (opt.verbose) std::fprintf(stderr, "[tp] prompt chunks of %d rows, %.0f MB of buffers per card\n", wb[0].P, wb[0].bytes / 1e6);
+        }
     }
     tok_host = dv[0].host<int32_t>(16);
     n_host = dv[0].host<int32_t>(16);
@@ -1608,6 +1686,189 @@ void TpEngine::forward_rows(const std::vector<int32_t>& toks, std::vector<float>
     m.pos += M;
 }
 
+void TpEngine::Impl::profile_add(std::vector<std::pair<const char*, sycl::event>>& evs) {
+    for (auto& [cat, e] : evs) {
+        const double us = double(e.get_profiling_info<sycl::info::event_profiling::command_end>() - e.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-3;
+        auto& s = prof[cat];
+        s.first += us;
+        s.second += 1;
+    }
+    evs.clear();
+    ++prof_steps;
+}
+
+// The state after a small step lives in the base state plus a replay log; a chunk (and a saved state) starts from the base state alone.
+void TpEngine::Impl::flush_gdp() {
+    if (!gdp_pending) return;
+    *apply_host = gdp_pending;
+    for (int g = 0; g < 2; ++g) {
+        sycl::queue& q = *dv[g].q;
+        q.memcpy(dv[g].gdp_apply, apply_host, sizeof(int32_t));
+        for (auto& b : blk[g])
+            if (b->gdp_state) k::gdp_flush<NHG>(q, b->gdp_state, b->gdp_xlog, b->gdp_ulog, dv[g].gdp_apply);
+    }
+    for (int g = 0; g < 2; ++g) dv[g].q->wait();
+    gdp_pending = 0;
+}
+
+// M prompt rows at positions base.. through the trunk, plus the drafter's cache rows for them (toks[M] must be the next token).
+// The same steps as submit_mt's fused path; no output head. Returns the number of all-reduces.
+int TpEngine::Impl::submit_wide(int g, const int32_t* toks, int M, int base, int seq, std::vector<std::pair<const char*, sycl::event>>* evs) {
+    auto P = [&](const char* cat, sycl::event e) {
+        if (evs) evs->emplace_back(cat, std::move(e));
+    };
+    TDev& d = dv[g];
+    TDev& peer = dv[1 - g];
+    WBuf& w = wb[g];
+    sycl::queue& q = *d.q;
+    auto& bl = blk[g];
+    const float eps = cfg.norm_eps;
+    const int E = cfg.experts_per_tok, nmax = base + M, nb = int(bl.size());
+    const bool sparse = nmax > k::mqa::kTopK;
+    constexpr int ldu = kRed, NQ = NHA * k::mqa::kD;
+    int32_t* nrow = w.nrow;
+    P("w misc", q.parallel_for(sycl::range<1>(size_t(M)), [=](sycl::id<1> i) { nrow[i] = base + 1 + int(i[0]); }));
+    P("w misc", k::embed_wide(q, embed_host, toks, w.S, D, M));
+
+    const size_t words = size_t(w.P) * kRed / 2, ring = std::min<size_t>(4, size_t(kMailSlots) * kMaxM * k::tp::kMaxReduce / words);
+    if (ring < 3) throw std::runtime_error("tp: prompt chunk too large for the mailbox");
+    int red = 0;
+    auto AR = [&](float* x, int n, int ld) {
+        const size_t off = size_t(seq + red) % ring * words;
+        P("w send", k::mail_send_wide(q, x, n, ld, M, peer.mail_inbox + off));
+        P("w recv", k::mail_recv_wide(q, x, n, ld, M, d.mail_inbox + off, err_host));
+        ++red;
+    };
+    auto GW = [&](const char* cat, const Mat& mat, const k::ActQ8& a, float* y, int ldy) { P(cat, k::gemm_w8a8_wide(q, mat.qs, mat.dT, a, y, ldy, mat.N)); };
+    auto step = [&](const k::WriteCoef* wc, const float* u2, const k::ReadCoef& r1, const float* nw1, float* x1, const TBlock* rt) {
+        P("w residual", k::wide_step<true>(q, w.S, wc ? *wc : k::WriteCoef{}, wc ? w.u : nullptr, ldu, u2, r1, nw1, x1, w.aq, rt != nullptr, rt ? rt->moe_read : k::ReadCoef{},
+                                           rt ? rt->moe_pre_norm : nullptr, w.aq2, D, eps, M));
+    };
+    const k::ReadCoef ro{{readout[0], readout[1], readout[2]}};
+    auto write_then_next = [&](const k::WriteCoef& wc, const float* u2, int bi) {
+        if (bi + 1 < nb) {
+            TBlock& n = *bl[size_t(bi + 1)];
+            step(&wc, u2, n.attn_read, n.attn_norm, n.spec.mixer == MixerKind::GDP ? nullptr : w.x, n.moe_ordinal >= 0 ? &n : nullptr);
+        } else {
+            step(&wc, u2, ro, final_norm[g], w.x, nullptr);
+        }
+    };
+
+    for (int bi = 0; bi < nb; ++bi) {
+        TBlock& b = *bl[size_t(bi)];
+        const bool moe = b.moe_ordinal >= 0;
+        if (bi == 0) step(nullptr, nullptr, b.attn_read, b.attn_norm, b.spec.mixer == MixerKind::GDP ? nullptr : w.x, moe ? &b : nullptr);
+        const int J = k::WideMoe::jobs(M, E);
+        if (moe) {
+            GW("w router", b.gate_down, w.aq2, w.gz, 1280);
+            P("w router", k::router_wide<10>(q, w.gz, 1280, b.router_bias, cfg.routed_scale, w.moe.ids, w.moe.gw, M));
+            P("w jobs", k::moe_jobs(q, w.moe, b.slot_table, M, E));
+            P("w jobs", k::pack_jobs(q, w.moe, w.gz + 512, 1280, J));
+        }
+        if (b.spec.mixer == MixerKind::GDP) {
+            GW("w gdp gemm", b.gdp_proj, w.aq, w.proj, GL::kProjRows);
+            P("w gdp prep", k::gdp_prep_wide<NHG>(q, w.proj, GL::kProjRows, b.gdp_xlog, b.gdp_small, w.gdp, M));
+            P("w gdp scan", k::gdp_scan_wide<NHG>(q, b.gdp_state, w.gdp, M));
+            P("w gdp post", k::gdp_post_wide<NHG>(q, w.proj, GL::kProjRows, b.gdp_xlog, b.gdp_small, w.gdp, w.aq, M));
+            GW("w gdp gemm", b.gdp_wo, w.aq, w.u, ldu);
+        } else {
+            GW("w attn gemm", b.attn_qkvi, w.aq, w.proj, kAttnRows);
+            const k::KvView kvv = d.kv.view(d.kvseq.table(), b.kv_layer);
+            P("w attn store", k::attn_store_kv<NHA>(q, w.proj, b.idx_kn_w, b.idx_kn_b, cfg.dsa_norm_eps, kvv, k::mqa::RowN(nullptr, nrow), w.wi, M, kAttnRows));
+            if (sparse) {
+                P("w attn index", k::layernorm(q, w.x, b.idx_qn_w, b.idx_qn_b, w.xn, D, cfg.dsa_norm_eps, M));
+                P("w attn index", k::quant_wide(q, w.xn, D, D, w.aq, M));
+                GW("w attn gemm", b.idx_wq_b, w.aq, w.qi, 512);
+            }
+            for (int a = 0; a < M; a += WBuf::WA) {
+                const int m = std::min(WBuf::WA, M - a), ngrid = base + a + m;
+                k::MqaScratch s = *w.mqs;
+                s.nrow = nrow + a;
+                const k::mqa::RowN rn{s.n, s.nrow};
+                const int32_t* rows = nullptr;
+                if (ngrid > k::mqa::kTopK) {
+                    P("w attn index", k::indexer_scores(q, w.qi + size_t(a) * 512, w.wi + size_t(a) * 4, kvv, rn, ngrid, s.scores, {}, m, 512));
+                    P("w attn topk", k::topk_select(q, s, ngrid, {}, m));
+                    rows = s.rows;
+                }
+                P("w attn core", k::mqa_partial<NHA>(q, w.proj + size_t(a) * kAttnRows, kvv, rows, rn, ngrid, s.part_o, s.part_ml, {}, m, kAttnRows));
+                P("w attn core", k::mqa_combine<NHA>(q, s.part_o, s.part_ml, rn, w.mix + size_t(a) * NQ, {}, m, NQ));
+            }
+            P("w attn store", k::quant_wide(q, w.mix, NQ, NQ, w.aq, M));
+            GW("w attn gemm", b.attn_wo, w.aq, w.u, ldu);
+        }
+        AR(w.u, D, ldu);
+        if (b.spec.ffn == FfnKind::None) {
+            write_then_next(b.attn_write, nullptr, bi);
+            continue;
+        }
+        step(&b.attn_write, nullptr, b.ffn_read, b.ffn_norm, nullptr, nullptr);
+        const Mat &w1 = moe ? b.sh_w1 : b.ffn_w1, &w2 = moe ? b.sh_w2 : b.ffn_w2;
+        GW("w ffn", w1, w.aq, w.t, b.ffn_hidden);
+        P("w act", k::act_q8<true>(q, w.t, b.ffn_hidden, cfg.act_clamp, w.aq, M));
+        GW("w ffn", w2, w.aq, w.u, ldu);
+        if (!moe) {
+            AR(w.u, D, ldu);
+            write_then_next(b.ffn_write, nullptr, bi);
+            continue;
+        }
+        for (int u0 = 0; u0 < J; u0 += w.moe.slice) {
+            const int c = std::min(w.moe.slice, J - u0);
+            P("w expert up", k::expert_up_pk<8, 2, 1, 2>(q, w.moe.slot, w.moe.n, c, w.moe.zp, w.moe.hp, cfg.act_clamp, u0, 48 * 256));
+            P("w expert down", k::expert_down_pk<8, 2, 1, 4, 2, 0, true>(q, w.moe.slot, w.moe.n, nullptr, c, w.moe.hp, 16, 0, w.moe.yp, u0, w.moe.tok, w.moe.pair));
+        }
+        P("w combine", k::combine_wide<10>(q, w.moe, w.u + D, kRed, M));
+        AR(w.u, kRed, kRed);
+        P("w residual", k::norm_q8<true>(q, w.u + D, kRed, b.routed_norm, nullptr, w.aq, 768, eps, M));
+        GW("w latent up", b.latent_up, w.aq, w.u2, D);
+        write_then_next(b.ffn_write, w.u2, bi);
+    }
+    if (has_mtp) {  // the drafter's cache needs its input rows only: K, V and index key of its one attention layer
+        TBlock& b = *mtp[g];
+        if (g == 0) {
+            P("w mtp", k::embed_rows(q, embed_host, toks + 1, w.u2, D, M));
+            P("w mtp", k::norm_q8<true>(q, w.u2, D, mtp_norm_in[0], nullptr, w.aq, D, eps, M));
+        } else {
+            P("w mtp", k::norm_q8<true>(q, w.x, D, mtp_norm_in[1], nullptr, w.aq, D, eps, M));
+        }
+        GW("w mtp", mtp_linear_half[g], w.aq, w.u2, D);
+        AR(w.u2, D, D);
+        P("w mtp", k::norm_q8<true>(q, w.u2, D, b.attn_norm, nullptr, w.aq, D, eps, M));
+        P("w mtp", k::gemm_w8a8_wide(q, b.attn_qkvi.qs, b.attn_qkvi.dT, w.aq, w.proj + NQ, kAttnRows, kAttnRows - NQ, NQ, kAttnRows));
+        P("w mtp", k::attn_store_kv<NHA>(q, w.proj, b.idx_kn_w, b.idx_kn_b, cfg.dsa_norm_eps, d.kv.view(d.kvseq.table(), b.kv_layer), k::mqa::RowN(nullptr, nrow), w.wi, M, kAttnRows));
+    }
+    return red;
+}
+
+void TpEngine::forward_wide(const std::vector<int32_t>& toks, std::vector<float>& all) {
+    Impl& m = *p_;
+    const int M = int(toks.size()) - 1;  // the last token is only the drafter's next token
+    if (!m.wb[0].P || M > m.wb[0].P) throw std::runtime_error("forward_wide: chunk too large");
+    m.flush_gdp();
+    std::copy(toks.begin(), toks.end(), m.wide_tok);
+    for (int g = 0; g < 2; ++g) m.dv[g].kvseq.ensure(m.dv[g].kv, m.pos + M);
+    int n = 0;
+    for (int g = 0; g < 2; ++g) n = m.submit_wide(g, m.wide_tok, M, m.pos, m.wide_seq, nullptr);
+    m.wide_seq += n;
+    const size_t vh = size_t(m.cfg.vocab / 2);
+    all.resize(size_t(M) * 2 * vh);
+    for (int g = 0; g < 2; ++g) {
+        TDev& d = m.dv[g];
+        for (int r = 0; r < M; r += kMaxM) {
+            const int c = std::min(kMaxM, M - r);
+            k::quantize_act_q8(*d.q, m.wb[g].x + size_t(r) * D, D, c, D, d.aq);
+            m.lm[g].mm_xmx(*d.q, d.aq, d.logits, int(vh));
+            for (int i = 0; i < c; ++i) d.q->memcpy(all.data() + (size_t(r + i) * 2 + size_t(g)) * vh, d.logits + size_t(i) * vh, vh * 4);
+            d.q->wait();
+        }
+    }
+    if (*m.err_host) throw std::runtime_error("forward_wide: all-reduce timed out");
+    m.pos += M;
+}
+
+void TpEngine::set_between(std::function<bool()> f) { p_->between = std::move(f); }
+int TpEngine::set_wide_min(int rows) { return std::exchange(p_->wide_min, rows); }
+
 int32_t TpEngine::prefill(const std::vector<int32_t>& toks, std::vector<float>* logits_out) {
     Impl& m = *p_;
     if (toks.empty()) throw std::runtime_error("prefill: empty tokens");
@@ -1617,7 +1878,37 @@ int32_t TpEngine::prefill(const std::vector<int32_t>& toks, std::vector<float>* 
     const int chunk = m.use_mail ? ((m.use_xmx_moe && m.opt.w8 && m.opt.tp_w8_router) ? 12 : 6) : 1;
     int32_t next = 0;
     int32_t out_toks[kMaxM];
-    for (size_t off = 0; off < toks.size(); ) {
+    size_t off = 0;
+    // Everything but the last token in large chunks, two in flight; the small step below then gives the logits and the pending drafter row.
+    if (m.wb[0].P && int(toks.size()) - 1 >= m.wide_min) {
+        m.flush_gdp();
+        std::copy(toks.begin(), toks.end(), m.wide_tok);
+        sycl::event done[2][2];
+        std::vector<std::pair<const char*, sycl::event>> evs;
+        for (int c = 0; int(toks.size() - 1 - off) >= m.wide_min; ++c) {
+            if (m.between && !m.between()) break;
+            const int M = int(std::min<size_t>(size_t(m.wb[0].P), toks.size() - 1 - off));
+            for (int g = 0; g < 2; ++g) m.dv[g].kvseq.ensure(m.dv[g].kv, m.pos + M);
+            int n = 0;
+            for (int g = 0; g < 2; ++g) {
+                n = m.submit_wide(g, m.wide_tok + off, M, m.pos, m.wide_seq, m.opt.profile ? &evs : nullptr);
+                done[c & 1][g] = m.dv[g].q->ext_oneapi_submit_barrier();
+            }
+            m.wide_seq += n;
+            if (c > 0)
+                for (auto& e : done[(c - 1) & 1]) e.wait();
+            for (int i = 0; i < M; ++i) m.hist.push_back(toks[off + size_t(i)]);
+            m.pos += M;
+            off += size_t(M);
+        }
+        for (int g = 0; g < 2; ++g) m.dv[g].q->wait();
+        if (*m.err_host) {
+            *m.err_host = 0;
+            if (++m.timeouts <= 3) std::fprintf(stderr, "[tp] WARNING: all-reduce timed out while reading a prompt (pos %d)\n", m.pos);
+        }
+        if (m.opt.profile) m.profile_add(evs);
+    }
+    for (; off < toks.size(); ) {
         const int M = int(std::min<size_t>(size_t(chunk), toks.size() - off));
         const bool is_last = (off + size_t(M) == toks.size());
         for (int i = 0; i < M; ++i) m.tok_host[i] = toks[off + size_t(i)];

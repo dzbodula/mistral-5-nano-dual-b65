@@ -98,14 +98,15 @@ sycl::event expert_pack_act(sycl::queue& q, const float* z, int ldz, int M, sycl
 
 // hidden [u][64][2][TOK][16] FP16. One thread: T tiles of 16 hidden rows over all of K = 768, G 512-byte loads in flight per tile.
 template <int RC, int NG, int T, int G, int CP = 0>
-sycl::event expert_up_pk(sycl::queue& q, const uint8_t* const* u_slots, const int32_t* u_n, int maxU, const sycl::half* zp, sycl::half* hp, float clamp = 16.f) {
+sycl::event expert_up_pk(sycl::queue& q, const uint8_t* const* u_slots, const int32_t* u_n, int maxU, const sycl::half* zp0, sycl::half* hp, float clamp = 16.f, int u0 = 0, size_t zst = 0) {
     using namespace pk;
     constexpr int TOK = RC * NG, NT = 128 / T;
     static_assert(12 % G == 0);
     return q.parallel_for(sycl::nd_range<1>(size_t(maxU) * NT, 8), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        const int g = int(it.get_global_id(0)), u = g / NT, t0 = (g % NT) * T;
-        const uint8_t* base = u_slots[u] + size_t(t0) * kUpTile;
-        if (u >= *u_n) return;
+        const int g = int(it.get_global_id(0)), u = g / NT, t0 = (g % NT) * T;  // u0, zst: experts [u0, u0 + maxU) with their own activations each
+        const uint8_t* base = u_slots[u0 + u] + size_t(t0) * kUpTile;
+        if (u0 + u >= *u_n) return;
+        const sycl::half* zp = zp0 + size_t(u0 + u) * zst;
         esimd::simd<uint8_t, 384> sc[T];
 #pragma unroll
         for (int t = 0; t < T; ++t) sc[t] = esimd::block_load<uint8_t, 384>(base + t * kUpTile, esimd::properties{esimd::alignment<64>});
@@ -146,18 +147,20 @@ sycl::event expert_up_pk(sycl::queue& q, const uint8_t* const* u_slots, const in
 }
 
 // y_part [u][tok_stride][768] for the tokens in u_mask. KS threads split K = 2048 of T tiles of 16 latent rows.
-template <int RC, int NG, int T, int KS, int G, int CP = 0>
+// With pair (JOBS): row m of expert u goes to y_part row pair[u * TOK + m] if tok[u * TOK + m] >= 0; experts [u0, u0 + maxU).
+template <int RC, int NG, int T, int KS, int G, int CP = 0, bool JOBS = false>
 sycl::event expert_down_pk(sycl::queue& q, const uint8_t* const* u_slots, const int32_t* u_n, const uint32_t* u_mask, int maxU, const sycl::half* hp, int M,
-                           int tok_stride, float* y_part) {
+                           int tok_stride, float* y_part, int u0 = 0, const int32_t* tok = nullptr, const int32_t* pair = nullptr) {
     using namespace pk;
     constexpr int TOK = RC * NG, NT = 48 / T, PER = 32 / KS;
     static_assert(PER % G == 0);
     return q.parallel_for(sycl::nd_range<1>(size_t(maxU) * NT * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<KS * T * TOK * 16 * sizeof(float)>();
         const int g = int(it.get_group(0)), ks = int(it.get_local_id(0)), u = g / NT, t0 = (g % NT) * T;
-        const uint8_t* base = u_slots[u] + kW2 + size_t(t0) * kDownTile;
-        const uint32_t mask = u_mask[u];
-        if (u >= *u_n) return;
+        const uint8_t* base = u_slots[u0 + u] + kW2 + size_t(t0) * kDownTile;
+        uint32_t mask = 0;
+        if constexpr (!JOBS) mask = u_mask[u];
+        if (u0 + u >= *u_n) return;
         const sycl::half* hu = hp + size_t(u) * 128 * TOK * 16;
         constexpr int SB = PER * 32;  // this thread's scale bytes per tile
         esimd::simd<uint8_t, SB> sc[T];
@@ -203,6 +206,18 @@ sycl::event expert_down_pk(sycl::queue& q, const uint8_t* const* u_slots, const 
 #pragma unroll
                     for (int g2 = 0; g2 < NG; ++g2)
                         acc[t].template select<RC * 16, 1>(g2 * RC * 16) += esimd::slm_block_load<float, RC * 16>(uint32_t(((j * T + t) * NG + g2) * RC * 64));
+        }
+        if constexpr (JOBS) {
+            esimd::simd<int32_t, TOK> tk = esimd::block_load<int32_t, TOK>(tok + size_t(u0 + u) * TOK, esimd::properties{esimd::alignment<4>});
+            esimd::simd<int32_t, TOK> pr = esimd::block_load<int32_t, TOK>(pair + size_t(u0 + u) * TOK, esimd::properties{esimd::alignment<4>});
+            for (int m = 0; m < TOK; ++m) {
+                if (int(tk[m]) < 0) break;
+                esimd::simd<float, T * 16> o;
+#pragma unroll
+                for (int t = 0; t < T; ++t) o.template select<16, 1>(t * 16) = acc[t].template select<16, 1>(m * 16);
+                esimd::block_store<float, T * 16>(y_part + size_t(int(pr[m])) * kLatent + t0 * 16, o, esimd::properties{esimd::alignment<64>});
+            }
+            return;
         }
         for (int m = 0; m < M; ++m) {
             if (!(mask & (1u << m))) continue;
