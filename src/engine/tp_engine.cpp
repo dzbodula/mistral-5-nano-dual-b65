@@ -28,6 +28,8 @@
 #include "kernels/sparse_mqa_decode.hpp"
 #include "kernels/tp_ops.hpp"
 #include "kernels/wide_prefill_esimd.hpp"
+#include "kernels/wide_attn_esimd.hpp"
+#include "kernels/big_regs.hpp"
 #include "model/catalog.hpp"
 #include "model/gdp_layout.hpp"
 #include "model/q8.hpp"
@@ -1784,15 +1786,14 @@ int TpEngine::Impl::submit_wide(int g, const int32_t* toks, int M, int base, int
                 const int m = std::min(WBuf::WA, M - a), ngrid = base + a + m;
                 k::MqaScratch s = *w.mqs;
                 s.nrow = nrow + a;
-                const k::mqa::RowN rn{s.n, s.nrow};
                 const int32_t* rows = nullptr;
                 if (ngrid > k::mqa::kTopK) {
-                    P("w attn index", k::indexer_scores(q, w.qi + size_t(a) * 512, w.wi + size_t(a) * 4, kvv, rn, ngrid, s.scores, {}, m, 512));
+                    P("w attn index", k::indexer_scores_wide(q, w.qi + size_t(a) * 512, w.wi + size_t(a) * 4, kvv, ngrid, s.scores, m));
                     P("w attn topk", k::topk_select(q, s, ngrid, {}, m));
                     rows = s.rows;
                 }
-                P("w attn core", k::mqa_partial<NHA>(q, w.proj + size_t(a) * kAttnRows, kvv, rows, rn, ngrid, s.part_o, s.part_ml, {}, m, kAttnRows));
-                P("w attn core", k::mqa_combine<NHA>(q, s.part_o, s.part_ml, rn, w.mix + size_t(a) * NQ, {}, m, NQ));
+                P("w attn core", k::mqa_partial_big(q, w.proj + size_t(a) * kAttnRows, kvv, rows, s.nrow, ngrid, s.part_o, s.part_ml, m, kAttnRows));
+                P("w attn core", k::mqa_combine_wide(q, s.part_o, s.part_ml, s.nrow, w.mix + size_t(a) * NQ, m, NQ));
             }
             P("w attn store", k::quant_wide(q, w.mix, NQ, NQ, w.aq, M));
             GW("w attn gemm", b.attn_wo, w.aq, w.u, ldu);
