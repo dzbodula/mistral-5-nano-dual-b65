@@ -70,6 +70,27 @@ inline sycl::event quantize_act_q8(sycl::queue& q, const float* x, int ldx, int 
     const int Mpad = a.Mpad, KB = K / 32, TT = Mpad / 16;
     int8_t* qo = a.q;
     float* so = a.s;
+    if (!rowmap && M <= 16 && deps.empty()) {
+        return q.parallel_for(sycl::nd_range<1>(size_t(KB), (KB % 8 == 0) ? 8 : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            namespace esimd = sycl::ext::intel::esimd;
+            const int kb = int(it.get_global_id(0));
+            esimd::simd<int8_t, 512> out(0);
+            esimd::simd<float, 16> sc(0.f);
+            for (int t = 0; t < M; ++t) {
+                esimd::simd<float, 32> v = esimd::block_load<float, 32>(x + size_t(t) * ldx + kb * 32, esimd::properties{esimd::alignment<16>});
+                const float amax = esimd::hmax<float>(esimd::abs(v));
+                const float inv = amax > 0.f ? (127.f / amax) : 0.f;
+                sc[t] = amax * (1.f / 127.f);
+                esimd::simd<float, 32> rv = esimd::rnde<float, 32>(v * inv);
+                esimd::simd<int8_t, 32> qv = rv;
+                esimd::simd<int32_t, 8> q32 = qv.template bit_cast_view<int32_t>().read();
+                auto out32 = out.template bit_cast_view<int32_t>();
+                out32.template select<8, 16>(t) = q32;
+            }
+            esimd::block_store<int8_t, 512>(qo + size_t(kb) * 512, out, esimd::properties{esimd::alignment<64>});
+            esimd::block_store<float, 16>(so + size_t(kb) * 16, sc, esimd::properties{esimd::alignment<64>});
+        });
+    }
     return q.submit([&](sycl::handler& h) {
         h.depends_on(deps);
         h.parallel_for(sycl::range<2>(size_t(KB), size_t(Mpad)), [=](sycl::id<2> id) {
@@ -235,6 +256,328 @@ sycl::event gemm_w8a8_sk(sycl::queue& q, const int8_t* qs, const uint16_t* dT, c
             for (int i = 0; i < EP; ++i) {  // element e = rb * 128 + r * 16 + t -> y[t][n0 + rb * 8 + r]
                 const int e = e0 + i, t = e % 16, row = n0 + (e / 128) * 8 + (e % 128) / 16;
                 if (t < M && row < N) y[size_t(t) * ldy + row] = v[i];
+            }
+        });
+    });
+}
+
+
+// K-split XMX DPAS W8A8 GEMM (1D block loads, optimal for K=768 on B65: 302 GB/s at M=4).
+template <int RB = 2, int KS = 4>
+sycl::event gemm_w8a8_ks1d(sycl::queue& q, const int8_t* qs, const uint16_t* dT, const ActQ8& a, float* y, int ldy, int N) {
+    namespace esimd = sycl::ext::intel::esimd;
+    namespace xmx = sycl::ext::intel::esimd::xmx;
+    constexpr int ROWS = RB * 8;
+    const int K = a.K, KB = K / 32, M = a.M, Mpad = a.Mpad, TT = Mpad / 16, Np = scales_pad(N);
+    const int row_tiles = (N + ROWS - 1) / ROWS;
+    const int8_t* xq = a.q;
+    const float* xs = a.s;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(size_t(row_tiles) * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<ROWS * 16 * KS * sizeof(float)>();
+            const int rt = int(it.get_group(0));
+            const int ks = int(it.get_local_id(0));
+            const int r0 = rt * ROWS;
+            esimd::simd<float, 128> acc[RB];
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb) acc[rb] = 0.f;
+            for (int kb = ks; kb < KB; kb += KS) {
+                esimd::simd<float, 16> s_x = esimd::block_load<float, 16>(xs + size_t(kb) * Mpad);
+                esimd::simd<int8_t, 512> b_in = esimd::block_load<int8_t, 512>(xq + (size_t(kb) * TT) * 512);
+                esimd::simd<sycl::half, ROWS> s_wh = esimd::block_load<sycl::half, ROWS>(
+                    reinterpret_cast<const sycl::half*>(dT) + size_t(kb) * Np + r0);
+                esimd::simd<float, ROWS> s_w = s_wh;
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb) {
+                    esimd::simd<int8_t, 256> a_in;
+                    const int base_r = r0 + rb * 8;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        a_in.template select<32, 1>(r * 32) =
+                            esimd::block_load<int8_t, 32>(qs + size_t(base_r + r) * K + kb * 32, esimd::properties{esimd::alignment<16>});
+                    esimd::simd<int32_t, 128> c32 = xmx::dpas<8, 8, int32_t>(b_in, a_in);
+                    esimd::simd<float, 128> cf = c32;
+                    esimd::simd<float, 8> sw8 = s_w.template select<8, 1>(rb * 8);
+                    acc[rb] += cf * (sw8.template replicate_vs_w_hs<8, 1, 16, 0>(0) * s_x.template replicate<8>());
+                }
+            }
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb)
+                esimd::slm_block_store<float, 128>(uint32_t(((ks * RB + rb) * 128) * sizeof(float)), acc[rb]);
+            esimd::barrier();
+            for (int rb = ks; rb < RB; rb += KS) {
+                esimd::simd<float, 128> sum = esimd::slm_block_load<float, 128>(uint32_t((rb * 128) * sizeof(float)));
+#pragma unroll
+                for (int k = 1; k < KS; ++k)
+                    sum += esimd::slm_block_load<float, 128>(uint32_t(((k * RB + rb) * 128) * sizeof(float)));
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = r0 + rb * 8 + r;
+                    if (row < N) {
+                        for (int t = 0; t < M; ++t) y[size_t(t) * ldy + row] = sum[r * 16 + t];
+                    }
+                }
+            }
+        });
+    });
+}
+
+// K-split XMX DPAS W8A8 GEMM with 2D block loads (verified 421..602 GB/s on Arc Pro B65 at M=4..16!).
+template <int RB = 2, int KS = 4>
+sycl::event gemm_w8a8_ks2d(sycl::queue& q, const int8_t* qs, const uint16_t* dT, const ActQ8& a, float* y, int ldy, int N) {
+    namespace esimd = sycl::ext::intel::esimd;
+    namespace xmx = sycl::ext::intel::esimd::xmx;
+    namespace xes = sycl::ext::intel::experimental::esimd;
+    constexpr int ROWS = RB * 8;
+    const int K = a.K, KB = K / 32, M = a.M, Mpad = a.Mpad, TT = Mpad / 16, Np = scales_pad(N);
+    const int row_tiles = (N + ROWS - 1) / ROWS;
+    const int8_t* xq = a.q;
+    const float* xs = a.s;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(size_t(row_tiles) * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<ROWS * 16 * KS * sizeof(float)>();
+            const int rt = int(it.get_group(0));
+            const int ks = int(it.get_local_id(0));
+            const int r0 = rt * ROWS;
+            esimd::simd<float, 128> acc[RB];
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb) acc[rb] = 0.f;
+            xes::config_2d_mem_access<int8_t, 32, 8, 1> w_cfg(qs, uint32_t(K - 1), uint32_t(Np - 1), uint32_t(K - 1), 0, 0);
+            for (int kb = ks; kb < KB; kb += KS) {
+                esimd::simd<float, 16> s_x = esimd::block_load<float, 16>(xs + size_t(kb) * Mpad);
+                esimd::simd<int8_t, 512> b_in = esimd::block_load<int8_t, 512>(xq + (size_t(kb) * TT) * 512);
+                esimd::simd<sycl::half, ROWS> s_wh = esimd::block_load<sycl::half, ROWS>(
+                    reinterpret_cast<const sycl::half*>(dT) + size_t(kb) * Np + r0);
+                esimd::simd<float, ROWS> s_w = s_wh;
+                w_cfg.set_x(uint32_t(kb * 32));
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb) {
+                    w_cfg.set_y(uint32_t(r0 + rb * 8));
+                    esimd::simd<int8_t, 256> a_in = xes::lsc_load_2d<int8_t, 32, 8, 1>(w_cfg);
+                    esimd::simd<int32_t, 128> c32 = xmx::dpas<8, 8, int32_t>(b_in, a_in);
+                    esimd::simd<float, 128> cf = c32;
+                    esimd::simd<float, 8> sw8 = s_w.template select<8, 1>(rb * 8);
+                    acc[rb] += cf * (sw8.template replicate_vs_w_hs<8, 1, 16, 0>(0) * s_x.template replicate<8>());
+                }
+            }
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb)
+                esimd::slm_block_store<float, 128>(uint32_t(((ks * RB + rb) * 128) * sizeof(float)), acc[rb]);
+            esimd::barrier();
+            for (int rb = ks; rb < RB; rb += KS) {
+                esimd::simd<float, 128> sum = esimd::slm_block_load<float, 128>(uint32_t((rb * 128) * sizeof(float)));
+#pragma unroll
+                for (int k = 1; k < KS; ++k)
+                    sum += esimd::slm_block_load<float, 128>(uint32_t(((k * RB + rb) * 128) * sizeof(float)));
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = r0 + rb * 8 + r;
+                    if (row < N) {
+                        for (int t = 0; t < M; ++t) y[size_t(t) * ldy + row] = sum[r * 16 + t];
+                    }
+                }
+            }
+        });
+    });
+}
+
+
+// K-split XMX DPAS W4A8 GEMM (1D loads, optimal for K=768 W4-g32 on B65, supports M=2..16).
+template <int RB = 2, int KS = 4>
+sycl::event gemm_w4a8_ks1d(sycl::queue& q, const uint8_t* q4, const uint16_t* dT, const ActQ8& a, float* y, int ldy, int N) {
+    namespace esimd = sycl::ext::intel::esimd;
+    namespace xmx = sycl::ext::intel::esimd::xmx;
+    constexpr int ROWS = RB * 8;
+    const int K = a.K, KB = K / 32, M = a.M, Mpad = a.Mpad, TT = Mpad / 16, Np = scales_pad(N);
+    const int row_tiles = (N + ROWS - 1) / ROWS;
+    const int8_t* xq = a.q;
+    const float* xs = a.s;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(size_t(row_tiles) * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<ROWS * 16 * KS * sizeof(float)>();
+            const int rt = int(it.get_group(0));
+            const int ks = int(it.get_local_id(0));
+            const int r0 = rt * ROWS;
+            esimd::simd<float, 128> acc[RB];
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb) acc[rb] = 0.f;
+            for (int kb = ks; kb < KB; kb += KS) {
+                esimd::simd<float, 16> s_x = esimd::block_load<float, 16>(xs + size_t(kb) * Mpad);
+                esimd::simd<int8_t, 512> b_in = esimd::block_load<int8_t, 512>(xq + (size_t(kb) * TT) * 512);
+                esimd::simd<sycl::half, ROWS> s_wh = esimd::block_load<sycl::half, ROWS>(
+                    reinterpret_cast<const sycl::half*>(dT) + size_t(kb) * Np + r0);
+                esimd::simd<float, ROWS> s_w = s_wh;
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb) {
+                    esimd::simd<uint8_t, 128> pk;
+                    const int base_r = r0 + rb * 8;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        pk.template select<16, 1>(r * 16) =
+                            esimd::block_load<uint8_t, 16>(q4 + size_t(base_r + r) * (K / 2) + kb * 16, esimd::properties{esimd::alignment<16>});
+                    esimd::simd<int8_t, 256> a_in;
+                    a_in.template select<128, 2>(0) = esimd::simd<int8_t, 128>(pk & uint8_t(0x0F)) - int8_t(8);
+                    a_in.template select<128, 2>(1) = esimd::simd<int8_t, 128>(pk >> 4) - int8_t(8);
+                    esimd::simd<int32_t, 128> c32 = xmx::dpas<8, 8, int32_t>(b_in, a_in);
+                    esimd::simd<float, 128> cf = c32;
+                    esimd::simd<float, 8> sw8 = s_w.template select<8, 1>(rb * 8);
+                    acc[rb] += cf * (sw8.template replicate_vs_w_hs<8, 1, 16, 0>(0) * s_x.template replicate<8>());
+                }
+            }
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb)
+                esimd::slm_block_store<float, 128>(uint32_t(((ks * RB + rb) * 128) * sizeof(float)), acc[rb]);
+            esimd::barrier();
+            for (int rb = ks; rb < RB; rb += KS) {
+                esimd::simd<float, 128> sum = esimd::slm_block_load<float, 128>(uint32_t((rb * 128) * sizeof(float)));
+#pragma unroll
+                for (int k = 1; k < KS; ++k)
+                    sum += esimd::slm_block_load<float, 128>(uint32_t(((k * RB + rb) * 128) * sizeof(float)));
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = r0 + rb * 8 + r;
+                    if (row < N) {
+                        for (int t = 0; t < M; ++t) y[size_t(t) * ldy + row] = sum[r * 16 + t];
+                    }
+                }
+            }
+        });
+    });
+}
+
+// K-split XMX DPAS W4A8 GEMM with 2D block loads (half the bytes of W8, supports M=2..16!).
+template <int RB = 2, int KS = 4>
+sycl::event gemm_w4a8_ks2d(sycl::queue& q, const uint8_t* q4, const uint16_t* dT, const ActQ8& a, float* y, int ldy, int N) {
+    namespace esimd = sycl::ext::intel::esimd;
+    namespace xmx = sycl::ext::intel::esimd::xmx;
+    namespace xes = sycl::ext::intel::experimental::esimd;
+    constexpr int ROWS = RB * 8;
+    const int K = a.K, KB = K / 32, M = a.M, Mpad = a.Mpad, TT = Mpad / 16, Np = scales_pad(N);
+    const int row_tiles = (N + ROWS - 1) / ROWS;
+    const int8_t* xq = a.q;
+    const float* xs = a.s;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(size_t(row_tiles) * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<ROWS * 16 * KS * sizeof(float)>();
+            const int rt = int(it.get_group(0));
+            const int ks = int(it.get_local_id(0));
+            const int r0 = rt * ROWS;
+            esimd::simd<float, 128> acc[RB];
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb) acc[rb] = 0.f;
+            xes::config_2d_mem_access<uint8_t, 16, 8, 1> w_cfg(q4, uint32_t(K / 2 - 1), uint32_t(Np - 1), uint32_t(K / 2 - 1), 0, 0);
+            for (int kb = ks; kb < KB; kb += KS) {
+                esimd::simd<float, 16> s_x = esimd::block_load<float, 16>(xs + size_t(kb) * Mpad);
+                esimd::simd<int8_t, 512> b_in = esimd::block_load<int8_t, 512>(xq + (size_t(kb) * TT) * 512);
+                esimd::simd<sycl::half, ROWS> s_wh = esimd::block_load<sycl::half, ROWS>(
+                    reinterpret_cast<const sycl::half*>(dT) + size_t(kb) * Np + r0);
+                esimd::simd<float, ROWS> s_w = s_wh;
+                w_cfg.set_x(uint32_t(kb * 16));
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb) {
+                    w_cfg.set_y(uint32_t(r0 + rb * 8));
+                    esimd::simd<uint8_t, 128> pk = xes::lsc_load_2d<uint8_t, 16, 8, 1>(w_cfg);
+                    esimd::simd<int8_t, 256> a_in;
+                    a_in.template select<128, 2>(0) = esimd::simd<int8_t, 128>(pk & uint8_t(0x0F)) - int8_t(8);
+                    a_in.template select<128, 2>(1) = esimd::simd<int8_t, 128>(pk >> 4) - int8_t(8);
+                    esimd::simd<int32_t, 128> c32 = xmx::dpas<8, 8, int32_t>(b_in, a_in);
+                    esimd::simd<float, 128> cf = c32;
+                    esimd::simd<float, 8> sw8 = s_w.template select<8, 1>(rb * 8);
+                    acc[rb] += cf * (sw8.template replicate_vs_w_hs<8, 1, 16, 0>(0) * s_x.template replicate<8>());
+                }
+            }
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb)
+                esimd::slm_block_store<float, 128>(uint32_t(((ks * RB + rb) * 128) * sizeof(float)), acc[rb]);
+            esimd::barrier();
+            for (int rb = ks; rb < RB; rb += KS) {
+                esimd::simd<float, 128> sum = esimd::slm_block_load<float, 128>(uint32_t((rb * 128) * sizeof(float)));
+#pragma unroll
+                for (int k = 1; k < KS; ++k)
+                    sum += esimd::slm_block_load<float, 128>(uint32_t(((k * RB + rb) * 128) * sizeof(float)));
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = r0 + rb * 8 + r;
+                    if (row < N) {
+                        for (int t = 0; t < M; ++t) y[size_t(t) * ldy + row] = sum[r * 16 + t];
+                    }
+                }
+            }
+        });
+    });
+}
+
+
+// 32-byte double-KB 2D-load K-split XMX DPAS W4A8 GEMM (verified +20..+32% faster on Arc Pro B65!).
+template <int RB = 2, int KS = 4>
+sycl::event gemm_w4a8_ks2d_32(sycl::queue& q, const uint8_t* q4, const uint16_t* dT, const ActQ8& a, float* y, int ldy, int N) {
+    namespace esimd = sycl::ext::intel::esimd;
+    namespace xmx = sycl::ext::intel::esimd::xmx;
+    namespace xes = sycl::ext::intel::experimental::esimd;
+    constexpr int ROWS = RB * 8;
+    const int K = a.K, KB2 = K / 64, M = a.M, Mpad = a.Mpad, TT = Mpad / 16, Np = scales_pad(N);
+    const int row_tiles = (N + ROWS - 1) / ROWS;
+    const int8_t* xq = a.q;
+    const float* xs = a.s;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(size_t(row_tiles) * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<ROWS * 16 * KS * sizeof(float)>();
+            const int rt = int(it.get_group(0));
+            const int ks = int(it.get_local_id(0));
+            const int r0 = rt * ROWS;
+            esimd::simd<float, 128> acc[RB];
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb) acc[rb] = 0.f;
+            xes::config_2d_mem_access<uint8_t, 32, 8, 1> w_cfg(q4, uint32_t(K / 2 - 1), uint32_t(Np - 1), uint32_t(K / 2 - 1), 0, 0);
+            for (int kb2 = ks; kb2 < KB2; kb2 += KS) {
+                const int kb0 = kb2 * 2, kb1 = kb0 + 1;
+                esimd::simd<float, 16> s_x0 = esimd::block_load<float, 16>(xs + size_t(kb0) * Mpad);
+                esimd::simd<float, 16> s_x1 = esimd::block_load<float, 16>(xs + size_t(kb1) * Mpad);
+                esimd::simd<int8_t, 512> b0 = esimd::block_load<int8_t, 512>(xq + (size_t(kb0) * TT) * 512);
+                esimd::simd<int8_t, 512> b1 = esimd::block_load<int8_t, 512>(xq + (size_t(kb1) * TT) * 512);
+                esimd::simd<sycl::half, ROWS> s_wh0 = esimd::block_load<sycl::half, ROWS>(reinterpret_cast<const sycl::half*>(dT) + size_t(kb0) * Np + r0);
+                esimd::simd<sycl::half, ROWS> s_wh1 = esimd::block_load<sycl::half, ROWS>(reinterpret_cast<const sycl::half*>(dT) + size_t(kb1) * Np + r0);
+                esimd::simd<float, ROWS> s_w0 = s_wh0, s_w1 = s_wh1;
+                w_cfg.set_x(uint32_t(kb2 * 32));
+#pragma unroll
+                for (int rb = 0; rb < RB; ++rb) {
+                    w_cfg.set_y(uint32_t(r0 + rb * 8));
+                    esimd::simd<uint8_t, 256> pk = xes::lsc_load_2d<uint8_t, 32, 8, 1>(w_cfg);
+                    esimd::simd<uint8_t, 128> pk0, pk1;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        pk0.template select<16, 1>(r * 16) = pk.template select<16, 1>(r * 32);
+                        pk1.template select<16, 1>(r * 16) = pk.template select<16, 1>(r * 32 + 16);
+                    }
+                    esimd::simd<int8_t, 256> a0, a1;
+                    a0.template select<128, 2>(0) = esimd::simd<int8_t, 128>(pk0 & uint8_t(0x0F)) - int8_t(8);
+                    a0.template select<128, 2>(1) = esimd::simd<int8_t, 128>(pk0 >> 4) - int8_t(8);
+                    a1.template select<128, 2>(0) = esimd::simd<int8_t, 128>(pk1 & uint8_t(0x0F)) - int8_t(8);
+                    a1.template select<128, 2>(1) = esimd::simd<int8_t, 128>(pk1 >> 4) - int8_t(8);
+                    esimd::simd<float, 128> c0 = xmx::dpas<8, 8, int32_t>(b0, a0);
+                    esimd::simd<float, 128> c1 = xmx::dpas<8, 8, int32_t>(b1, a1);
+                    esimd::simd<float, 8> sw0 = s_w0.template select<8, 1>(rb * 8);
+                    esimd::simd<float, 8> sw1 = s_w1.template select<8, 1>(rb * 8);
+                    acc[rb] += c0 * (sw0.template replicate_vs_w_hs<8, 1, 16, 0>(0) * s_x0.template replicate<8>());
+                    acc[rb] += c1 * (sw1.template replicate_vs_w_hs<8, 1, 16, 0>(0) * s_x1.template replicate<8>());
+                }
+            }
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb)
+                esimd::slm_block_store<float, 128>(uint32_t(((ks * RB + rb) * 128) * sizeof(float)), acc[rb]);
+            esimd::barrier();
+            for (int rb = ks; rb < RB; rb += KS) {
+                esimd::simd<float, 128> sum = esimd::slm_block_load<float, 128>(uint32_t((rb * 128) * sizeof(float)));
+#pragma unroll
+                for (int k = 1; k < KS; ++k)
+                    sum += esimd::slm_block_load<float, 128>(uint32_t(((k * RB + rb) * 128) * sizeof(float)));
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = r0 + rb * 8 + r;
+                    if (row < N) {
+                        for (int t = 0; t < M; ++t) y[size_t(t) * ldy + row] = sum[r * 16 + t];
+                    }
+                }
             }
         });
     });

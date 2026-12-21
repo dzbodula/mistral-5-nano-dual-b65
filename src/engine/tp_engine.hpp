@@ -1,18 +1,12 @@
-// Tensor-parallel decode on 2 GPUs (opt-in, `--tp`; the default 2-GPU mode is the layer split).
+// Tensor-parallel decode + speculative MTP engine on 2 Intel Arc Pro Battlemage GPUs (`--tp`).
 //
-// Every block runs on both GPUs at once, each with half of the weights:
-//   GDP: heads 0-11 / 12-23 (q|k|v|beta|decay|gate rows, conv channels, state), wo column halves.
-//   Attention: q heads 0-7 / 8-15, wo column halves; K/V/indexer projections, the indexer and
-//              the KV cache are replicated (one KV head).
-//   Shared expert / dense FFN: w1 row halves, w2 column halves.
-//   Routed experts: expert e belongs to GPU e % 2 (VRAM cache of its own experts, misses read
-//              pinned host memory zero-copy); the router, latent projections and norms are replicated.
-//   LM head: vocabulary halves; the host takes the max of both GPUs' packed argmax keys.
-// Partial sums meet in kernels::allreduce2 (pinned host memory, in-kernel flag handshake): one
-// per mixer and one per FFN (shared + routed latent fused: 3072 + 768 floats), 72 per token. The
-// wide residual is replicated, so both GPUs hold bit-identical state. Each GPU records its token
-// forward as a SYCL graph per attention bucket; the host submits both and waits for both.
-// The prompt is fed token by token (batched TP prefill and MTP are not implemented yet).
+// Features:
+//   - Direct-to-VRAM streaming expert loader (no 48 GB pinned host-RAM expert copy; < 2.2 GB host RAM).
+//   - Level Zero P2P self-flagging mailbox all-reduce (BF16/FP32, auto fallback to host mailbox).
+//   - Full multi-token TP2 forward (M = 1..6) captured as SYCL graphs per (M, attention bucket).
+//   - Sharded TP2 native MTP speculative decoding (depth 1..5, 100% resident MTP experts) with
+//     lossless W4-g32 draft LM head (--draft-vocab) and lossless N-gram suffix copy lookup (--lookup).
+//   - Fast batched TP2 prefill (chunks of M = 6).
 #pragma once
 
 #include <sycl/sycl.hpp>
@@ -27,6 +21,7 @@
 namespace nemo {
 
 struct EngineOptions;
+struct SpecStats;
 
 class TpEngine {
 public:
@@ -34,6 +29,8 @@ public:
     ~TpEngine();
     int32_t step(int32_t token, std::vector<float>* logits_out = nullptr);
     int32_t prefill(const std::vector<int32_t>& toks, std::vector<float>* logits_out = nullptr);
+    std::vector<int32_t> spec_round(int32_t tn);
+    const SpecStats& spec_stats() const;
     void reset();
     int pos() const;
     double coverage() const;

@@ -58,12 +58,21 @@ struct EngineOptions {
     double mtp_cache_frac = 0.25; // below full coverage: share of the MTP layer's 512 experts kept in VRAM (drafts skip the rest)
     bool static_cache = false;  // no dynamic expert-cache swaps (reproducible numerics below 100% coverage)
     int sessions = 1;           // concurrent sessions (GDP state slots, KV page tables); > 1 needs W8 + batched prefill, no MTP
+    std::string tp_wire = "bf16"; // TP2 all-reduce wire: bf16, fp32, legacy
+    bool tp_p2p = true;         // use Level Zero P2P VRAM mailbox when supported
+    int draft_vocab = 65536;    // lossless W4 draft head vocab size for TP2 MTP (0 = full W8)
+    int lookup = 4;             // lossless N-gram suffix copy speculation length (0 = off)
+    bool tp_w4_ffn = false;     // ablation: W4-g32 on dense/shared FFNs
+    bool tp_w4_lm = false;      // ablation: W4-g32 on target LM head
+    bool tp_w4_dense = false;   // ablation: W4-g32 on GDP + FFN projections
+    bool tp_w8_router = false;
+    int tp_tree = 0;  // ablation: W8 on gate_down + latent_up
 };
 
 struct SpecStats {
     long rounds = 0, drafted = 0, accepted = 0, emitted = 0;
     double ms_draft = 0, ms_verify = 0;
-    long depth_hist[3] = {0, 0, 0};
+    long depth_hist[5] = {0, 0, 0, 0, 0};
 };
 
 // Per-row sampling request for multi-session batches: rows with temperature > 0 get their
@@ -192,7 +201,7 @@ public:
     std::vector<int32_t> mb_wait(int mb);
     void batch_logits(int row, std::vector<float>& out) const;  // logits of the last decode_batch (micro-batch 0)  // logits of row `row` of the last decode_batch
     void clear_profile();
-    const SpecStats& spec_stats() const { return spec_; }
+    const SpecStats& spec_stats() const;
     int pos() const { return pos_; }
     void reset();
     void print_profile() const;

@@ -56,13 +56,14 @@ inline sycl::event wide_read_norm(sycl::queue& q, const float* S0, ReadCoef c, c
 
 // S_k = gamma_k S_k + w_k (u + u2)   (u2 optional). Batched: M tokens, S [M][3][n], u/u2 [M][n].
 inline sycl::event wide_write(sycl::queue& q, float* S, WriteCoef c, const float* u, int n = kDim,
-                              const std::vector<sycl::event>& deps = {}, const float* u2 = nullptr, int M = 1) {
+                              const std::vector<sycl::event>& deps = {}, const float* u2 = nullptr, int M = 1, int ldu = 0) {
+    const int su = ldu > 0 ? ldu : n;
     return q.submit([&](sycl::handler& h) {
         h.depends_on(deps);
         h.parallel_for(sycl::range<2>(size_t(M), size_t(n)), [=](sycl::id<2> id) {
             const size_t tk = id[0];
             const int j = int(id[1]);
-            const float uj = u[tk * n + j] + (u2 ? u2[tk * n + j] : 0.f);
+            const float uj = u[tk * su + j] + (u2 ? u2[tk * n + j] : 0.f);
             float* St = S + tk * 3 * n;
 #pragma unroll
             for (int k = 0; k < kStreams; ++k) St[k * n + j] = c.gamma[k] * St[k * n + j] + c.w[k] * uj;
@@ -74,12 +75,19 @@ inline sycl::event wide_write(sycl::queue& q, float* S, WriteCoef c, const float
 //   S_k = gamma_k S_k + w_k (u + u2);  x1 = RMSNorm(sum_k r1_k S_k) * nw1;  [x2 likewise]
 // Same work-group shape, element order and reductions as wide_write + wide_read_norm; results
 // differ from the unfused sequence only by FMA contraction (BF16 parity: KL 2e-5, top-1 100%).
-inline sycl::event wide_write_read(sycl::queue& q, float* S, WriteCoef wc, const float* u, const float* u2, ReadCoef r1,
-                                   const float* nw1, float* x1, bool has2, ReadCoef r2, const float* nw2, float* x2,
-                                   int n = kDim, float eps = 1e-5f) {
+inline sycl::event wide_write_read(sycl::queue& q, float* S0, WriteCoef wc, const float* u0, const float* u20, ReadCoef r1,
+                                   const float* nw1, float* x10, bool has2, ReadCoef r2, const float* nw2, float* x20,
+                                   int n = kDim, float eps = 1e-5f, int M = 1, int ldu = 0) {
+    const int su = ldu > 0 ? ldu : n;
     constexpr int WG = 512, PER = 8;
-    return q.parallel_for(sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    return q.parallel_for(sycl::nd_range<1>(size_t(M) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const size_t tk = it.get_group(0);
         const int lid = int(it.get_local_id(0));
+        float* S = S0 + tk * 3 * n;
+        const float* u = u0 + tk * su;
+        const float* u2 = u20 ? (u20 + tk * n) : nullptr;
+        float* x1 = x10 + tk * n;
+        float* x2 = has2 ? (x20 + tk * n) : nullptr;
         float v1[PER], v2[PER];
         float ss1 = 0.f, ss2 = 0.f;
 #pragma unroll
@@ -116,6 +124,14 @@ inline sycl::event wide_write_read(sycl::queue& q, float* S, WriteCoef wc, const
                 if (has2) x2[j] = v2[i] * rr2 * nw2[j];
             }
         }
+    });
+}
+
+// Gather M rows of width D from src[idx[m]] into dst[m].
+inline sycl::event gather_rows_f32(sycl::queue& q, const float* src, const int32_t* idx, float* dst, int D, int M) {
+    return q.parallel_for(sycl::range<2>(size_t(M), size_t(D)), [=](sycl::id<2> id) {
+        const size_t m = id[0], j = id[1];
+        dst[m * D + j] = src[size_t(idx[m]) * D + j];
     });
 }
 
@@ -271,11 +287,12 @@ inline sycl::event clamped_relu2_inplace(sycl::queue& q, float* x, int n, float 
 }
 
 // y = RMSNorm(x) * w  (one work-group per row; n <= 8192). Batched: M rows of n.
-inline sycl::event rmsnorm(sycl::queue& q, const float* x0, const float* w, float* y0, int n, float eps, int M = 1) {
+inline sycl::event rmsnorm(sycl::queue& q, const float* x0, const float* w, float* y0, int n, float eps, int M = 1, int ldx = 0) {
+    const int sx = ldx > 0 ? ldx : n;
     constexpr int WG = 1024;
     return q.parallel_for(sycl::nd_range<1>(size_t(M) * WG, WG), [=](sycl::nd_item<1> it) {
         const int lid = int(it.get_local_id(0));
-        const float* x = x0 + it.get_group(0) * size_t(n);
+        const float* x = x0 + it.get_group(0) * size_t(sx);
         float* y = y0 + it.get_group(0) * size_t(n);
         float ss = 0.f;
         for (int i = lid; i < n; i += WG) ss += x[i] * x[i];

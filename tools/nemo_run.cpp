@@ -78,6 +78,15 @@ int main(int argc, char** argv) {
         else if (a == "--parity-ref") parity_ref = next();
         else if (a == "--split") opt.split = std::stoi(next());
         else if (a == "--topk-dump") topk_dump = true;
+        else if (a == "--tp-wire") opt.tp_wire = next();
+        else if (a == "--no-p2p") opt.tp_p2p = false;
+        else if (a == "--draft-vocab") opt.draft_vocab = std::stoi(next());
+        else if (a == "--lookup") opt.lookup = std::stoi(next());
+        else if (a == "--tp-w4-ffn") opt.tp_w4_ffn = true;
+        else if (a == "--tp-w4-lm") opt.tp_w4_lm = true;
+        else if (a == "--tp-w4-dense") opt.tp_w4_dense = true;
+        else if (a == "--tp-w8-router") opt.tp_w8_router = true;
+        else if (a == "--tree") opt.tp_tree = std::stoi(next());
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
@@ -85,7 +94,7 @@ int main(int argc, char** argv) {
     }
     // One GPU stages its uncached experts over PCIe per chunk: bigger chunks amortize the copies.
     if (!chunk_set && n_gpus == 1 && opt.prefill_chunk > 0) opt.prefill_chunk = 2048;
-    if (opt.tp || opt.sessions > 1) mtp_set = true, opt.mtp = 0;
+    if (opt.sessions > 1) mtp_set = true, opt.mtp = 0;
     if (!mtp_set) opt.mtp = (opt.w8 && !opt.fp8_ref && opt.prefill_chunk > 0 && parity_ref.empty()) ? 3 : 0;
     try {
         nemo::TekkenTokenizer tok(model + "/tekken.json");
@@ -399,7 +408,7 @@ int main(int argc, char** argv) {
                          opt.mtp, produced, ms, ms / produced, 1e3 * produced / ms, st.rounds,
                          st.drafted ? 100.0 * st.accepted / st.drafted : 0.0, st.rounds ? double(st.emitted) / st.rounds : 0.0,
                          st.rounds ? st.ms_draft / st.rounds : 0.0, st.rounds ? st.ms_verify / st.rounds : 0.0);
-            std::fprintf(stderr, "  rounds by depth: 1:%ld 2:%ld 3:%ld\n", st.depth_hist[0], st.depth_hist[1], st.depth_hist[2]);
+            std::fprintf(stderr, "  rounds by depth: 1:%ld 2:%ld 3:%ld 4:%ld 5:%ld\n", st.depth_hist[0], st.depth_hist[1], st.depth_hist[2], st.depth_hist[3], st.depth_hist[4]);
             eng.print_profile();
             report_cache();
             return 0;

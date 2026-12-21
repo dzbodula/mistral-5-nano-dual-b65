@@ -270,7 +270,6 @@ Engine::Engine(const std::vector<sycl::queue*>& queues, const std::string& model
     : dir_(model_dir), opt_(opt) {
     if (queues.empty()) throw std::runtime_error("Engine: no queues");
     if (opt_.tp) {
-        if (opt_.mtp > 0) throw std::runtime_error("--tp does not support MTP yet");
         if (opt_.vision) throw std::runtime_error("--tp does not support image input yet");
         cfg_ = load_model_config(model_dir + "/params.json");
         tp_ = std::make_unique<TpEngine>(queues, model_dir, opt_);
@@ -2718,7 +2717,16 @@ void Engine::spec_commit(int acc) {
     spec_.depth_hist[Dd - 1]++;
 }
 
+const SpecStats& Engine::spec_stats() const {
+    return tp_ ? tp_->spec_stats() : spec_;
+}
+
 std::vector<int32_t> Engine::spec_round(int32_t tn) {
+    if (tp_) {
+        auto out = tp_->spec_round(tn);
+        pos_ = tp_->pos();
+        return out;
+    }
     cache_maintain();
     if (!mtp_) throw std::runtime_error("spec_round: MTP disabled");
     // Adaptive depth: maximize expected tokens per ms, E(D) = 1 + sum_j prod_{i<=j} p_i over the

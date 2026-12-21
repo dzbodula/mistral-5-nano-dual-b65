@@ -140,7 +140,8 @@ struct MqaScratch {
 // qi: token j at qi + j*ld_qi ([4][128]); w: token j at w + j*4 (already / sqrt(512)).
 inline sycl::event indexer_scores(sycl::queue& q, const float* qi, const float* w, const KvView kv0, const mqa::RowN nd,
                                   int ngrid, float* scores, const std::vector<sycl::event>& deps = {}, int M = 1,
-                                  int ld_qi = mqa::kIdxHeads * mqa::kIdxD) {
+                                  int ld_qi = mqa::kIdxHeads * mqa::kIdxD, const uint32_t* tree_mask = nullptr,
+                                  const int32_t* tree_base = nullptr) {
     using namespace mqa;
     constexpr int WG = 256;
     return q.submit([&](sycl::handler& h) {
@@ -179,6 +180,10 @@ inline sycl::event indexer_scores(sycl::queue& q, const float* qi, const float* 
             float s = 0.f;
 #pragma unroll
             for (int hh = 0; hh < kIdxHeads; ++hh) s += sycl::fmax(acc[hh] * ks, 0.f) * qs[kIdxHeads * kIdxD + hh];
+            if (tree_mask) {
+                const int b0 = tree_base ? *tree_base : (*nd.nd - 1);
+                if (t >= b0 && !((tree_mask[j] >> (t - b0)) & 1u)) s = -INFINITY;
+            }
             scores[size_t(j) * ngrid + t] = s;
         });
     });
@@ -393,7 +398,8 @@ inline sycl::event attn_store_kv(sycl::queue& q, const float* proj0, const float
 template <int NH = mqa::kHeads>
 inline sycl::event mqa_partial(sycl::queue& q, const float* qv0, const KvView kv0, const int32_t* rows0,
                                const mqa::RowN nd, int mgrid, float* part_o0, float* part_ml0,
-                               const std::vector<sycl::event>& deps = {}, int M = 1, int ld_q = 0) {
+                               const std::vector<sycl::event>& deps = {}, int M = 1, int ld_q = 0,
+                               const uint32_t* tree_mask = nullptr, const int32_t* tree_base = nullptr) {
     using namespace mqa;
     constexpr int WG = 256;
     const int chunks = max_chunks(std::min(mgrid, kTopK));
@@ -460,9 +466,11 @@ inline sycl::event mqa_partial(sycl::queue& q, const float* qv0, const KvView kv
 #pragma unroll
                 for (int hh = 0; hh < NH; ++hh) acc[hh] += sycl::permute_group_by_xor(sg0, acc[hh], 1);
                 if (hf == 0) {
-                    const float ks = r < nr ? ksc[r] : 0.f;
+                    const int b0 = tree_mask ? (tree_base ? *tree_base : (*nd.nd - 1)) : 0;
+                    const bool ok = (r < nr) && (!tree_mask || rid[r] < b0 || ((tree_mask[j] >> (rid[r] - b0)) & 1u));
+                    const float ks = ok ? ksc[r] : 0.f;
 #pragma unroll
-                    for (int hh = 0; hh < NH; ++hh) ps[hh * kChunk + r] = r < nr ? acc[hh] * ks : -INFINITY;
+                    for (int hh = 0; hh < NH; ++hh) ps[hh * kChunk + r] = ok ? acc[hh] * ks : -INFINITY;
                 }
             }
             sycl::group_barrier(it.get_group());
@@ -539,20 +547,45 @@ template <int NH = mqa::kHeads>
 inline sycl::event sparse_mqa_decode(sycl::queue& q, const float* qv, const float* qi, const float* w, const KvView kv,
                                      int ngrid, const MqaScratch& s, float* out,
                                      const std::vector<sycl::event>& deps = {}, int M = 1, int ld_q = 0, int ld_qi = 0,
-                                     int ld_out = 0) {
+                                     int ld_out = 0, const uint32_t* tree_mask = nullptr, const int32_t* tree_base = nullptr) {
     using namespace mqa;
     const bool sparse = ngrid > kTopK;
     const int32_t* rows = nullptr;
     std::vector<sycl::event> d = deps;
     if (sparse) {
-        auto e = indexer_scores(q, qi, w, kv, mqa::RowN{s.n, s.nrow}, ngrid, s.scores, deps, M, ld_qi ? ld_qi : kIdxHeads * kIdxD);
+        auto e = indexer_scores(q, qi, w, kv, mqa::RowN{s.n, s.nrow}, ngrid, s.scores, deps, M, ld_qi ? ld_qi : kIdxHeads * kIdxD,
+                                tree_mask, tree_base);
         e = topk_select(q, s, ngrid, {e}, M);
         d = {e};
         rows = s.rows;
     }
     const mqa::RowN rn{s.n, s.nrow};
-    auto e = mqa_partial<NH>(q, qv, kv, rows, rn, ngrid, s.part_o, s.part_ml, d, M, ld_q);
+    auto e = mqa_partial<NH>(q, qv, kv, rows, rn, ngrid, s.part_o, s.part_ml, d, M, ld_q, tree_mask, tree_base);
     return mqa_combine<NH>(q, s.part_o, s.part_ml, rn, out, {e}, M, ld_out);
+}
+
+// Compact accepted speculative tree KV rows path[1..n_acc] -> base_pos + 1..n_acc (strictly increasing path!).
+inline sycl::event kv_compact_rows(sycl::queue& q, const KvView kv, int base_pos, const int32_t* path, int n_acc) {
+    if (n_acc <= 0) return {};
+    return q.parallel_for(sycl::nd_range<1>(size_t(mqa::kD), mqa::kD), [=](sycl::nd_item<1> it) {
+        const int i = int(it.get_local_id(0));
+        for (int k = 1; k <= n_acc; ++k) {
+            const int src_rel = path[k];
+            if (src_rel != k) {
+                const int src = base_pos + src_rel;
+                const int dst = base_pos + k;
+                kv.k(dst)[i] = kv.k(src)[i];
+                kv.v(dst)[i] = kv.v(src)[i];
+                if (i < mqa::kIdxD) kv.ki(dst)[i] = kv.ki(src)[i];
+                if (i == 0) {
+                    *kv.sk(dst) = *kv.sk(src);
+                    *kv.sv(dst) = *kv.sv(src);
+                    *kv.si(dst) = *kv.si(src);
+                }
+            }
+            sycl::group_barrier(it.get_group());
+        }
+    });
 }
 
 }  // namespace nemo::kernels

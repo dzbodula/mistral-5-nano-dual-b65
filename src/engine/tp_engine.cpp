@@ -1,7 +1,11 @@
 #include "engine/tp_engine.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -9,6 +13,8 @@
 #include <map>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 
 #include "engine/engine.hpp"
 #include "engine/mat.hpp"
@@ -28,11 +34,14 @@ namespace nemo {
 
 namespace {
 constexpr int D = 3072;
-constexpr int NHG = gdp::kHeads / 2;      // GDP heads per GPU
-constexpr int NHA = k::mqa::kHeads / 2;   // attention q heads per GPU
+constexpr int NHG = gdp::kHeads / 2;      // 12 GDP heads per GPU
+constexpr int NHA = k::mqa::kHeads / 2;   // 8 attention q heads per GPU
 using GL = gdp::Layout<NHG>;
 constexpr int kAttnRows = NHA * k::mqa::kD + 2 * k::mqa::kD + k::mqa::kIdxD + k::mqa::kIdxHeads;  // 2692
-constexpr int kRed = D + 768;             // FFN all-reduce: shared partial | routed latent partial
+constexpr int kRed = D + 768;             // 3840: shared partial (3072) | routed latent partial (768)
+constexpr int kMaxM = k::tp::kMaxRows;    // 16 (supports linear MTP + up to 12-node Draft Tree!)
+constexpr int kMailSlots = 96;            // >= 72 trunk + 8 MTP all-reduces per graph
+
 float sigm(float x) { return 1.f / (1.f + std::exp(-x)); }
 float bf16f(uint16_t v) {
     const uint32_t u = uint32_t(v) << 16;
@@ -56,6 +65,9 @@ template <class T>
 void append(std::vector<T>& a, const std::vector<T>& b) {
     a.insert(a.end(), b.begin(), b.end());
 }
+double now_ms_tp() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 }  // namespace
 
 struct TDev {
@@ -63,23 +75,48 @@ struct TDev {
     int g = 0;
     std::vector<void*> allocs;
     uint64_t vram = 0;
+    // Trunk activation buffers sized for up to kMaxM rows
     float *S = nullptr, *x = nullptr, *r = nullptr, *h = nullptr, *proj = nullptr, *mix = nullptr, *u = nullptr, *u2 = nullptr,
           *t = nullptr, *gz = nullptr, *yn768 = nullptr, *xn = nullptr, *qi = nullptr, *wi = nullptr, *logits = nullptr;
-    sycl::half* eh = nullptr;
-    int32_t *ids = nullptr, *epoch = nullptr, *host_ids = nullptr;
-    float *gw = nullptr, *host_w = nullptr;
+    float *pHm = nullptr;  // [kMaxM][D] post-norm trunk hidden (saved for MTP carry)
+    // MTP buffers (sharded across both GPUs)
+    float *mtpH = nullptr;       // [kMaxM][D] pending trunk/MTP hidden
+    float *mtpH_tree = nullptr;  // [kMaxM][D] saved tree node hidden states on GPU1
+    float *mtpX = nullptr;       // [kMaxM][D] MTP residual
+    float *mtp_h = nullptr;      // [4][D] post-norm MTP hidden (up to 4 batched tree rows)
+    float *mtp_in = nullptr;     // [kMaxM][D] normed embed (GPU0) or normed H (GPU1)
+    float *mtp_logits = nullptr; // [4][draft_vh] draft logits
+    sycl::half* eh = nullptr;    // single-token [10*2048] or multi-token fallback
+    sycl::half* zVnni = nullptr; // [24*512] even/odd VNNI2 FP16 latent activations for XMX MoE
+    sycl::half* hVnni = nullptr; // [kTreeMaxU*64*512] even/odd VNNI2 FP16 expert hiddens for XMX MoE
+    int32_t *ids = nullptr, *epoch = nullptr;
+    int32_t *tree_parent = nullptr, *tree_base = nullptr, *path_dev = nullptr, *mtp_gather = nullptr;
+    uint32_t *tree_mask = nullptr;
+    float *gw = nullptr;
     const uint8_t** slots = nullptr;
-    uint64_t* argmax_part = nullptr;
+    // Deduplicated multi-token half-expert scratch (supports up to M=16 tokens!)
+    const uint8_t** uSlots = nullptr;
+    float* uG = nullptr;
+    uint32_t* uMask = nullptr;
+    int32_t* uN = nullptr;
+    float* yPart = nullptr;
+    k::ActQ8 aq{};
+    uint64_t* argmax_part = nullptr;  // [kMaxM * 256] (supports top-2 reduction!)
     std::unique_ptr<k::MqaScratch> mqs;
-    KvPool kv;  // replicated KV (one KV head): both GPUs store every row
+    KvPool kv;   // replicated KV: 8 trunk attention layers (+ 1 MTP attention layer when mtp > 0)
     KvSeq kvseq;
     int kv_layers = 0;
-    float* red_host = nullptr;  // pinned [kMaxCalls][kMaxReduce]: this GPU's all-reduce slots
-    int32_t* flag = nullptr;    // pinned 64 B
+    // Fast P2P / host self-flagging mailbox: [kMailSlots][kMaxM][kMaxReduce] uint32_t
+    uint32_t* mail_inbox = nullptr;
+    bool mail_is_p2p = false;
+    // Legacy host-pinned all-reduce (for --tp-wire legacy A/B)
+    float* red_host = nullptr;
+    int32_t* flag = nullptr;
+
     template <class T>
     T* dev(size_t n) {
         T* p = sycl::malloc_device<T>(n, *q);
-        if (!p) throw std::runtime_error("device OOM on GPU" + std::to_string(g));
+        if (!p) throw std::runtime_error("device OOM on GPU" + std::to_string(g) + " (" + std::to_string((n * sizeof(T)) >> 20) + " MiB)");
         allocs.push_back(p);
         vram += n * sizeof(T);
         return p;
@@ -97,27 +134,50 @@ struct TDev {
         q->memcpy(d, v.data(), v.size() * sizeof(T)).wait();
         return d;
     }
-    Mat mat(const std::vector<uint16_t>& v, int N, int K, bool w8) {
+    Mat mat(const std::vector<uint16_t>& v, int N, int K, bool w8, bool w4 = false) {
         Mat m;
         m.N = N;
         m.K = K;
+        if (w4) {
+            const auto qm = q8::quantize_bf16_w4(v.data(), N, K);
+            const int Np = k::scales_pad(N);
+            uint8_t* dq = dev<uint8_t>(size_t(Np) * (K / 2));
+            uint16_t* dd = dev<uint16_t>(qm.d.size());
+            const auto dt_host = k::transpose_scales(qm.d.data(), N, K);
+            uint16_t* ddt = dev<uint16_t>(dt_host.size());
+            q->memcpy(dq, qm.q4.data(), qm.q4.size());
+            if (Np > N) q->memset(dq + size_t(N) * (K / 2), 0x88, size_t(Np - N) * (K / 2));
+            q->memcpy(dd, qm.d.data(), qm.d.size() * 2);
+            q->memcpy(ddt, dt_host.data(), dt_host.size() * 2).wait();
+            m.q4 = dq;
+            m.d = dd;
+            m.dT = ddt;
+            return m;
+        }
         if (!w8) {
             m.bf16 = upload(v);
             return m;
         }
         const auto qm = q8::quantize_bf16(v.data(), N, K);
-        int8_t* dq = dev<int8_t>(qm.qs.size());
+        const int Np = k::scales_pad(N);
+        int8_t* dq = dev<int8_t>(size_t(Np) * K);
         uint16_t* dd = dev<uint16_t>(qm.d.size());
+        const auto dt_host = k::transpose_scales(qm.d.data(), N, K);
+        uint16_t* ddt = dev<uint16_t>(dt_host.size());
         q->memcpy(dq, qm.qs.data(), qm.qs.size());
-        q->memcpy(dd, qm.d.data(), qm.d.size() * 2).wait();
+        if (Np > N) q->memset(dq + size_t(N) * K, 0, size_t(Np - N) * K);
+        q->memcpy(dd, qm.d.data(), qm.d.size() * 2);
+        q->memcpy(ddt, dt_host.data(), dt_host.size() * 2).wait();
         m.qs = dq;
         m.d = dd;
+        m.dT = ddt;
         return m;
     }
     ~TDev() {
         if (!q) return;
         q->wait();
         if (mqs) mqs->free(*q);
+        aq.free(*q);
         for (void* p : allocs) sycl::free(p, *q);
     }
 };
@@ -131,6 +191,7 @@ struct TBlock {
     Mat gdp_proj, gdp_wo;
     gdp::SmallParams gdp_small{};
     float *gdp_state = nullptr, *gdp_conv = nullptr;
+    float *snap_state = nullptr, *snap_conv = nullptr;  // [(kMaxM - 1) * state/conv]
     Mat attn_qkvi, attn_wo, idx_wq_b;
     float *idx_qn_w = nullptr, *idx_qn_b = nullptr, *idx_kn_w = nullptr, *idx_kn_b = nullptr;
     int kv_layer = -1;
@@ -138,28 +199,59 @@ struct TBlock {
     int ffn_hidden = 0;  // this GPU's half
     Mat gate_down, sh_w1, sh_w2, latent_up;
     float *router_bias = nullptr, *routed_norm = nullptr;
-    const uint8_t** slot_table = nullptr;
     uint8_t* cache_vram = nullptr;
+    const uint8_t** slot_table = nullptr;  // [512]: VRAM ptr for e%2==g, nullptr for peer's experts
 };
 
 struct TpEngine::Impl {
-    EngineOptions opt;
     ModelConfig cfg;
     Checkpoint ck;
     Catalog cat;
-    std::unique_ptr<ExpertStore> store;
+    EngineOptions opt;
     TDev dv[2];
     std::vector<std::unique_ptr<TBlock>> blk[2];
-    Mat lm[2];
-    float* final_norm[2] = {};
-    float readout[3] = {};
+    float readout[3]{};
+    float* final_norm[2]{};
+    Mat lm[2];       // full target LM head [vocab/2, D]
+    Mat lm_draft[2]; // lossless fast draft LM head [draft_vh, D] (W4-g32 or W8)
+    int draft_vocab = 0;
+    // Sharded MTP block (1 block: attention + shortcut MoE)
+    std::unique_ptr<TBlock> mtp[2];
+    Mat mtp_linear_half[2];  // GPU0: cols [0..D) (embed), GPU1: cols [D..2D) (hidden)
+    float* mtp_norm_in[2]{}; // GPU0: mtp_norm_e, GPU1: mtp_norm_h
+    float* mtp_norm[2]{};    // post-MTP norm (replicated)
+    bool has_mtp = false;
+    bool use_mail = true;
+    bool use_bf16_wire = true;
+    bool use_xmx_mt = true;
+    bool use_dedup_mt = true;
+    bool use_xmx_moe = true;
+
     uint16_t* embed_host = nullptr;
     int32_t *tok_host = nullptr, *n_host = nullptr, *epoch_host = nullptr, *err_host = nullptr;
-    uint64_t* key_host = nullptr;  // [2][8]
+    int32_t *mtp_tok_host = nullptr, *mtp_n_host = nullptr;
+    int32_t *tree_parent_host = nullptr, *tree_base_host = nullptr, *path_host = nullptr, *mtp_gather_host = nullptr;
+    uint32_t *tree_mask_host = nullptr, *mtp_tree_mask_host = nullptr;
+    uint64_t* key_host = nullptr;      // [2][32] (up to kMaxM keys per GPU)
+    uint64_t* mtp_key_host = nullptr;  // [2][16] (up to 4 rows x top-2 keys per GPU)
     int pos = 0, epoch = 0;
     double coverage = 0;
     long timeouts = 0;
-    std::map<int, std::vector<sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>>> graphs;
+
+    // MTP speculative state
+    int pend_p0 = 0, pend_m = 0;
+    std::vector<int32_t> pend_tok;
+    std::vector<int32_t> hist;  // token history for lossless N-gram suffix copy lookup
+    SpecStats spec{};
+    double spec_p[5] = {0.75, 0.65, 0.55, 0.45, 0.35};
+    double spec_cost[5] = {0, 0, 0, 0, 0};
+
+    using ExecGraph = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
+    // Key: (M, ngrid, save_snap)
+    std::map<std::tuple<int, int, int>, std::vector<ExecGraph>> graphs;
+    // Key: (M, ngrid, logits) for MTP forward
+    std::map<std::tuple<int, int, int>, std::vector<ExecGraph>> mtp_graphs;
+
     std::map<std::string, std::pair<double, size_t>> prof;
     int prof_steps = 0;
 
@@ -184,8 +276,20 @@ struct TpEngine::Impl {
         return out;
     }
     void load();
-    void build_cache();
-    void submit(int g, int ngrid, std::vector<std::pair<const char*, sycl::event>>* evs);
+    void load_experts_direct();
+    void submit_mt(int g, int M, int ngrid, bool save_snap, bool use_tree, std::vector<std::pair<const char*, sycl::event>>* evs);
+    void submit_mtp(int g, int M, int ngrid, bool do_logits, bool use_mtp_h, bool top2, bool use_tree,
+                    std::vector<std::pair<const char*, sycl::event>>* evs);
+    void run_trunk(int M, int base_pos, bool save_snap, bool use_tree, std::vector<float>* last_logits_out, int32_t* out_toks);
+    void run_mtp_ex(int M, int p0, bool do_logits, bool use_mtp_h, bool top2, bool use_tree, int32_t* top1_out, int32_t* top2_out);
+    int32_t run_mtp(int M, int p0, bool do_logits, bool use_mtp_h) {
+        int32_t t1 = 0;
+        run_mtp_ex(M, p0, do_logits, use_mtp_h, false, false, &t1, nullptr);
+        return t1;
+    }
+    std::vector<int32_t> spec_round_tree(int32_t tn);
+    int choose_depth() const;
+    std::vector<int32_t> suffix_lookup(int max_d) const;
     int grid_bucket(int n) const {
         if (n <= k::mqa::kTopK) return std::min(k::mqa::kTopK, opt.ctx);
         int b = k::mqa::kTopK;
@@ -213,10 +317,12 @@ void TpEngine::Impl::load() {
         return c;
     };
     const bool w8 = opt.w8;
+    const bool w4_ffn = opt.tp_w4_ffn;
+    const bool w4_lm = opt.tp_w4_lm;
+    const bool w4_dense = opt.tp_w4_dense;
     int moe_ord = 0;
     for (const auto& spec : cfg.blocks) {
         const int mi = spec.mixer_sublayer;
-        // host-side tensors shared by both halves
         std::vector<uint16_t> gq, gk, gv, gb, gd, gg, gwo;
         std::vector<float> cq, ck_, cv, alog, dtb, onorm;
         std::vector<uint16_t> aq, ak, av, aik, aiw, awo, aqb;
@@ -276,8 +382,8 @@ void TpEngine::Impl::load() {
                 append(pr, rows_of(gb, D, h0 * gdp::kSteps, GL::kBeta));
                 append(pr, rows_of(gd, D, h0, GL::kDecay));
                 append(pr, rows_of(gg, D, h0 * gdp::kDv, GL::kGate));
-                b->gdp_proj = d.mat(pr, GL::kProjRows, D, w8);
-                b->gdp_wo = d.mat(cols_of(gwo, D, gdp::kGate, h0 * gdp::kDv, GL::kGate), D, GL::kGate, w8);
+                b->gdp_proj = d.mat(pr, GL::kProjRows, D, w8, w4_dense);
+                b->gdp_wo = d.mat(cols_of(gwo, D, gdp::kGate, h0 * gdp::kDv, GL::kGate), D, GL::kGate, w8, w4_dense);
                 std::vector<float> conv = slice(cq, size_t(h0) * gdp::kDk * gdp::kConv, size_t(GL::kQ) * gdp::kConv);
                 append(conv, slice(ck_, size_t(h0) * gdp::kSteps * gdp::kDk * gdp::kConv, size_t(GL::kK) * gdp::kConv));
                 append(conv, slice(cv, size_t(h0) * gdp::kSteps * gdp::kDv * gdp::kConv, size_t(GL::kV) * gdp::kConv));
@@ -287,15 +393,19 @@ void TpEngine::Impl::load() {
                 b->gdp_small.o_norm = d.upload(slice(onorm, size_t(h0) * gdp::kDv, GL::kGate));
                 b->gdp_state = d.dev<float>(GL::kStateFloats);
                 b->gdp_conv = d.dev<float>(GL::kConvStateFloats);
+                if (has_mtp) {
+                    b->snap_state = d.dev<float>(size_t(kMaxM) * GL::kStateFloats);
+                    b->snap_conv = d.dev<float>(size_t(kMaxM) * GL::kConvStateFloats);
+                }
             } else {
                 std::vector<uint16_t> pr = rows_of(aq, D, g * NHA * k::mqa::kD, NHA * k::mqa::kD);
                 append(pr, ak);
                 append(pr, av);
                 append(pr, aik);
                 append(pr, aiw);
-                b->attn_qkvi = d.mat(pr, kAttnRows, D, w8);
-                b->attn_wo = d.mat(cols_of(awo, D, 4096, g * NHA * k::mqa::kD, NHA * k::mqa::kD), D, NHA * k::mqa::kD, w8);
-                b->idx_wq_b = d.mat(aqb, 512, D, w8);
+                b->attn_qkvi = d.mat(pr, kAttnRows, D, w8, false);
+                b->attn_wo = d.mat(cols_of(awo, D, 4096, g * NHA * k::mqa::kD, NHA * k::mqa::kD), D, NHA * k::mqa::kD, w8, false);
+                b->idx_wq_b = d.mat(aqb, 512, D, w8, false);
                 b->idx_qn_w = d.upload(f32(L(mi, "attention.indexer.q_input_norm.weight")));
                 b->idx_qn_b = d.upload(f32(L(mi, "attention.indexer.q_input_norm.bias")));
                 b->idx_kn_w = d.upload(f32(L(mi, "attention.indexer.k_norm.weight")));
@@ -307,17 +417,18 @@ void TpEngine::Impl::load() {
                 b->ffn_write = write_coef(L(fi, "ffn_connection"));
                 b->ffn_norm = d.upload(f32(L(fi, "ffn_norm.weight")));
                 const int hh = H / 2;
-                Mat w1 = d.mat(rows_of(f1, D, g * hh, hh), hh, D, w8);
-                Mat w2 = d.mat(cols_of(f2, D, H, g * hh, hh), D, hh, w8);
+                const bool use_w4 = w4_ffn || w4_dense;
+                Mat w1 = d.mat(rows_of(f1, D, g * hh, hh), hh, D, w8, use_w4);
+                Mat w2 = d.mat(cols_of(f2, D, H, g * hh, hh), D, hh, w8, use_w4);
                 if (moe) {
                     b->sh_w1 = w1;
                     b->sh_w2 = w2;
                     b->moe_read = read_coef(L(mi, "shortcut_moe_reader"));
                     b->moe_pre_norm = d.upload(f32(L(mi, "shortcut_moe_pre_norm.weight")));
-                    b->gate_down = d.mat(gate_down, 512 + 768, D, false);
+                    b->gate_down = d.mat(gate_down, 512 + 768, D, opt.tp_w8_router, false);
                     b->router_bias = d.upload(f32(L(mi, "router_biases")));
                     b->routed_norm = d.upload(f32(L(mi, "routed_expert_norm.weight")));
-                    b->latent_up = d.mat(lat_up, D, 768, false);
+                    b->latent_up = d.mat(lat_up, D, 768, opt.tp_w8_router, false);
                 } else {
                     b->ffn_w1 = w1;
                     b->ffn_w2 = w2;
@@ -327,46 +438,143 @@ void TpEngine::Impl::load() {
             blk[g].push_back(std::move(b));
         }
     }
+
+    // Optional sharded MTP block (1 attention + shortcut MoE layer, 100% resident across 2 GPUs)
+    if (has_mtp) {
+        const std::string pre = "mtp_layers.0.";
+        const auto aq = bf16(pre + "attention.wq.weight");
+        const auto ak = bf16(pre + "attention.wk.weight");
+        const auto av = bf16(pre + "attention.wv.weight");
+        const auto aik = bf16(pre + "attention.indexer.wk.weight");
+        const auto aiw = bf16(pre + "attention.indexer.weights_proj.weight");
+        const auto awo = bf16(pre + "attention.wo.weight");
+        const auto aqb = bf16(pre + "attention.indexer.wq_b.weight");
+        const auto f1 = bf16(pre + "shared_experts.w1.weight");
+        const auto f2 = bf16(pre + "shared_experts.w2.weight");
+        auto gate_down = bf16(pre + "gate.weight");
+        append(gate_down, bf16(pre + "routed_expert_down_proj.weight"));
+        const auto lat_up = bf16(pre + "routed_expert_up_proj.weight");
+        const auto ml = bf16("mtp_linear.weight");  // [D, 2*D]
+        const auto ne = f32("mtp_norm_e.weight");
+        const auto nh = f32("mtp_norm_h.weight");
+        const auto mn = f32("mtp_norm.weight");
+        for (int g = 0; g < 2; ++g) {
+            TDev& d = dv[g];
+            auto b = std::make_unique<TBlock>();
+            b->spec.mixer = MixerKind::Attention;
+            b->spec.ffn = FfnKind::ShortcutMoE;
+            b->moe_ordinal = int(cat.experts.size());  // ordinal 28 = MTP experts
+            b->attn_norm = d.upload(f32(pre + "attention_norm.weight"));
+            b->ffn_norm = d.upload(f32(pre + "ffn_norm.weight"));
+            b->moe_pre_norm = d.upload(f32(pre + "shortcut_moe_pre_norm.weight"));
+            std::vector<uint16_t> pr = rows_of(aq, D, g * NHA * k::mqa::kD, NHA * k::mqa::kD);
+            append(pr, ak);
+            append(pr, av);
+            append(pr, aik);
+            append(pr, aiw);
+            b->attn_qkvi = d.mat(pr, kAttnRows, D, true, false);
+            b->attn_wo = d.mat(cols_of(awo, D, 4096, g * NHA * k::mqa::kD, NHA * k::mqa::kD), D, NHA * k::mqa::kD, true, false);
+            b->idx_wq_b = d.mat(aqb, 512, D, true, false);
+            b->idx_qn_w = d.upload(f32(pre + "attention.indexer.q_input_norm.weight"));
+            b->idx_qn_b = d.upload(f32(pre + "attention.indexer.q_input_norm.bias"));
+            b->idx_kn_w = d.upload(f32(pre + "attention.indexer.k_norm.weight"));
+            b->idx_kn_b = d.upload(f32(pre + "attention.indexer.k_norm.bias"));
+            b->kv_layer = d.kv_layers++;
+            const int hh = 2048;
+            b->sh_w1 = d.mat(rows_of(f1, D, g * hh, hh), hh, D, true, false);
+            b->sh_w2 = d.mat(cols_of(f2, D, 4096, g * hh, hh), D, hh, true, false);
+            b->ffn_hidden = hh;
+            b->gate_down = d.mat(gate_down, 512 + 768, D, true, false);
+            b->router_bias = d.upload(f32(pre + "router_biases"));
+            b->routed_norm = d.upload(f32(pre + "routed_expert_norm.weight"));
+            b->latent_up = d.mat(lat_up, D, 768, true, false);
+            mtp[g] = std::move(b);
+            // GPU0 handles embed half [0..D), GPU1 handles hidden half [D..2D)
+            mtp_linear_half[g] = d.mat(cols_of(ml, D, 2 * D, g * D, D), D, D, true, false);
+            mtp_norm_in[g] = d.upload(g == 0 ? ne : nh);
+            mtp_norm[g] = d.upload(mn);
+        }
+    }
+
     {
         const auto v = f32("wide_residual_readout.read_logit");
         for (int j = 0; j < 3; ++j) readout[j] = sigm(v[j]);
     }
     const auto lmw = bf16("output.weight");
     const int vh = cfg.vocab / 2;
+    draft_vocab = (has_mtp && opt.draft_vocab > 0) ? std::min(cfg.vocab, (opt.draft_vocab / 256) * 256) : 0;
+    const int dvh = draft_vocab / 2;
     for (int g = 0; g < 2; ++g) {
         TDev& d = dv[g];
         final_norm[g] = d.upload(f32("norm.weight"));
-        lm[g] = d.mat(rows_of(lmw, D, g * vh, vh), vh, D, opt.w8);
+        lm[g] = d.mat(rows_of(lmw, D, g * vh, vh), vh, D, w8, w4_lm);
+        if (draft_vocab > 0) {
+            // Lossless fast W4-g32 draft head over the top draft_vocab Tekken tokens (split 50/50 across GPUs)
+            lm_draft[g] = d.mat(rows_of(lmw, D, g * dvh, dvh), dvh, D, false, true);
+        }
         int hmax = 4096;
         for (auto& b : blk[g]) hmax = std::max(hmax, b->ffn_hidden);
-        d.S = d.dev<float>(3 * D);
-        d.x = d.dev<float>(D);
-        d.r = d.dev<float>(D);
-        d.h = d.dev<float>(D);
-        d.proj = d.dev<float>(std::max(GL::kProjRows, kAttnRows));
-        d.mix = d.dev<float>(4096);
-        d.u = d.dev<float>(kRed);
-        d.u2 = d.dev<float>(D);
-        d.t = d.dev<float>(size_t(hmax));
-        d.gz = d.dev<float>(512 + 768);
-        d.yn768 = d.dev<float>(768);
-        d.xn = d.dev<float>(D);
-        d.qi = d.dev<float>(512);
-        d.wi = d.dev<float>(4);
-        d.eh = d.dev<sycl::half>(10 * 4096);
-        d.ids = d.dev<int32_t>(16);
-        d.gw = d.dev<float>(16);
-        d.slots = d.dev<const uint8_t*>(16);
+        d.S = d.dev<float>(size_t(kMaxM) * 3 * D);
+        d.x = d.dev<float>(size_t(kMaxM) * D);
+        d.r = d.dev<float>(size_t(kMaxM) * D);
+        d.h = d.dev<float>(size_t(kMaxM) * D);
+        d.proj = d.dev<float>(size_t(kMaxM) * std::max(GL::kProjRows, kAttnRows));
+        d.mix = d.dev<float>(size_t(kMaxM) * 4096);
+        d.u = d.dev<float>(size_t(kMaxM) * kRed);
+        d.u2 = d.dev<float>(size_t(kMaxM) * D);
+        d.t = d.dev<float>(size_t(kMaxM) * size_t(hmax));
+        d.gz = d.dev<float>(size_t(kMaxM) * (512 + 768));
+        d.yn768 = d.dev<float>(size_t(kMaxM) * 768);
+        d.xn = d.dev<float>(size_t(kMaxM) * D);
+        d.qi = d.dev<float>(size_t(kMaxM) * 512);
+        d.wi = d.dev<float>(size_t(kMaxM) * 4);
+        d.pHm = d.dev<float>(size_t(kMaxM) * D);
+        if (has_mtp) {
+            d.mtpH = d.dev<float>(size_t(kMaxM) * D);
+            d.mtpH_tree = d.dev<float>(size_t(kMaxM) * D);
+            d.mtpX = d.dev<float>(size_t(kMaxM) * D);
+            d.mtp_h = d.dev<float>(size_t(4) * D);
+            d.mtp_in = d.dev<float>(size_t(kMaxM) * D);
+            if (dvh > 0) d.mtp_logits = d.dev<float>(size_t(4) * size_t(dvh));
+        }
+        d.eh = d.dev<sycl::half>(size_t(k::kMtMaxU) * k::kMtTok * k::kHalfHidden);
+        d.zVnni = d.dev<sycl::half>(24 * 512);
+        d.hVnni = d.dev<sycl::half>(size_t(k::kTreeMaxU) * 64 * 512);
+        d.ids = d.dev<int32_t>(size_t(kMaxM) * 16);
+        d.tree_parent = d.dev<int32_t>(16);
+        d.tree_mask = d.dev<uint32_t>(16);
+        d.tree_base = d.dev<int32_t>(4);
+        d.path_dev = d.dev<int32_t>(16);
+        d.mtp_gather = d.dev<int32_t>(16);
+        d.gw = d.dev<float>(size_t(kMaxM) * 16);
+        d.slots = d.dev<const uint8_t*>(size_t(kMaxM) * 16);
+        d.uSlots = d.dev<const uint8_t*>(k::kTreeMaxU);
+        d.uG = d.dev<float>(size_t(k::kTreeMaxU) * k::kTreeTok);
+        d.uMask = d.dev<uint32_t>(k::kTreeMaxU);
+        d.uN = d.dev<int32_t>(16);
+        d.yPart = d.dev<float>(size_t(k::kTreeMaxU) * k::kTreeTok * k::kLatent);
+        d.aq = k::ActQ8::alloc(*d.q, 16, hmax);
         d.epoch = d.dev<int32_t>(16);
         d.q->memset(d.epoch, 0, 64);
-        d.argmax_part = d.dev<uint64_t>(256);
-        d.logits = d.dev<float>(size_t(vh));
-        d.host_ids = d.host<int32_t>(16);
-        d.host_w = d.host<float>(16);
-        d.mqs = std::make_unique<k::MqaScratch>(k::MqaScratch::alloc(*d.q, opt.ctx));
-        d.red_host = d.host<float>(size_t(k::tp::kMaxCalls) * k::tp::kMaxReduce);
-        d.flag = d.host<int32_t>(16);
-        std::memset(d.flag, 0, 64);
+        d.argmax_part = d.dev<uint64_t>(size_t(kMaxM) * 256);
+        d.logits = d.dev<float>(size_t(kMaxM) * size_t(vh));
+        d.mqs = std::make_unique<k::MqaScratch>(k::MqaScratch::alloc(*d.q, opt.ctx, kMaxM, size_t(kMaxM) * opt.ctx));
+
+        // P2P / host self-flagging mailbox
+        const size_t mail_words = size_t(kMailSlots) * kMaxM * k::tp::kMaxReduce;
+        if (d.mail_is_p2p) {
+            d.mail_inbox = d.dev<uint32_t>(mail_words);
+        } else {
+            d.mail_inbox = d.host<uint32_t>(mail_words);
+        }
+        d.q->fill(d.mail_inbox, k::tp::kMailEmpty, mail_words).wait();
+
+        if (!use_mail) {
+            d.red_host = d.host<float>(size_t(k::tp::kMaxCalls) * k::tp::kMaxReduce);
+            d.flag = d.host<int32_t>(16);
+            std::memset(d.flag, 0, 64);
+        }
+
         d.kv.init(*d.q, d.kv_layers, (opt.ctx + k::KvView::kPage - 1) / k::KvView::kPage);
         d.vram += d.kv.bytes();
         d.kvseq.init(*d.q, opt.ctx);
@@ -380,85 +588,153 @@ void TpEngine::Impl::load() {
     n_host = dv[0].host<int32_t>(16);
     epoch_host = dv[0].host<int32_t>(16);
     err_host = dv[0].host<int32_t>(16);
-    key_host = dv[0].host<uint64_t>(16);
+    mtp_tok_host = dv[0].host<int32_t>(16);
+    mtp_n_host = dv[0].host<int32_t>(16);
+    tree_parent_host = dv[0].host<int32_t>(16);
+    tree_base_host = dv[0].host<int32_t>(16);
+    path_host = dv[0].host<int32_t>(16);
+    mtp_gather_host = dv[0].host<int32_t>(16);
+    tree_mask_host = dv[0].host<uint32_t>(16);
+    mtp_tree_mask_host = dv[0].host<uint32_t>(16);
+    key_host = dv[0].host<uint64_t>(64);
+    mtp_key_host = dv[0].host<uint64_t>(32);
     std::memset(err_host, 0, 64);
 }
 
-// Routed experts: GPU g owns experts e with e % 2 == g. Each GPU caches as many of its own
-// experts as fit (all of them when possible; else by profile frequency, else lowest ids); the
-// rest are read zero-copy from pinned host memory.
-void TpEngine::Impl::build_cache() {
-    const int nl = int(cat.experts.size());
-    std::vector<uint64_t> prof(size_t(nl + 1) * 512, 0);
-    if (!opt.expert_profile.empty()) {
-        if (FILE* f = std::fopen(opt.expert_profile.c_str(), "rb")) {
-            char magic[8];
-            uint32_t n = 0;
-            if (std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "NEMOEXP1", 8) == 0 && std::fread(&n, 4, 1, f) == 1) {
-                std::vector<uint64_t> c(size_t(n) * 512);
-                if (std::fread(c.data(), 8, c.size(), f) == c.size())
-                    for (size_t i = 0; i < std::min(c.size(), prof.size()); ++i) prof[i] = c[i];
-            }
-            std::fclose(f);
-        }
+// Direct-to-VRAM streaming TP2 half-expert loader: reads MXFP4 routed experts from NVMe shards
+// and shards each expert 50/50 by hidden dimension (4096 -> 2048 per GPU) into GPU0 and GPU1 VRAM.
+// Zero 48 GB pinned host-RAM mirror, AND 0% EP2 binomial load imbalance!
+void TpEngine::Impl::load_experts_direct() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t full_slot = cat.expert_bytes;
+    constexpr uint64_t half_slot = k::kHalfExpertBytes;  // 1,671,168 bytes
+    const int n_trunk = int(cat.experts.size());
+    const int n_total = n_trunk + (has_mtp && !cat.mtp_experts.empty() ? 1 : 0);
+
+    std::vector<int> fds;
+    for (const auto& path : ck.shards) {
+        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error("tp direct loader: cannot open " + path);
+        ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+        fds.push_back(fd);
     }
-    const uint64_t slot = store->slot_bytes();
+
+    uint64_t total_bytes = 0;
     uint64_t cached = 0;
-    std::vector<const uint8_t*> table(512);
-    for (int g = 0; g < 2; ++g) {
-        TDev& d = dv[g];
-        double budget;
-        if (opt.cache_gb >= 0) {
-            budget = opt.cache_gb * 1e9;
-        } else {
-            const double total = double(d.q->get_device().get_info<sycl::info::device::global_mem_size>());
-            budget = total - double(d.vram) - opt.reserve_gb * 1e9;
+    constexpr int kBatch = 16;
+    // Raw read buffer (normal host memory) + double-buffered pinned half-expert staging per GPU
+    std::vector<uint8_t> raw_buf(size_t(kBatch) * full_slot);
+    uint8_t* stage[2][2];
+    for (int b = 0; b < 2; ++b)
+        for (int g = 0; g < 2; ++g) {
+            stage[b][g] = sycl::malloc_host<uint8_t>(size_t(kBatch) * half_slot, *dv[0].q);
+            if (!stage[b][g]) throw std::runtime_error("tp direct loader: staging malloc_host failed");
         }
-        long slots = std::max(0L, long(budget / double(slot)));
-        // candidates: (frequency, layer, expert) over this GPU's experts, hottest first
-        struct C {
-            double f;
-            int l, e;
-        };
-        std::vector<C> cand;
-        for (int l = 0; l < nl; ++l) {
-            const uint64_t* c = &prof[size_t(l) * 512];
-            const double sum = double(std::accumulate(c, c + 512, uint64_t(0)));
-            for (int e = g; e < 512; e += 2) cand.push_back({sum > 0 ? double(c[e]) / sum : 1.0 / (1 + e), l, e});
-        }
-        std::stable_sort(cand.begin(), cand.end(), [](const C& a, const C& b) { return a.f > b.f; });
-        std::vector<std::vector<char>> keep(size_t(nl), std::vector<char>(512, 0));
-        for (size_t i = 0; i < cand.size() && long(i) < slots; ++i) keep[size_t(cand[i].l)][size_t(cand[i].e)] = 1;
-        for (auto& bp : blk[g]) {
-            TBlock& b = *bp;
-            if (b.moe_ordinal < 0) continue;
-            const int l = b.moe_ordinal;
-            int nk = 0;
-            for (int e = 0; e < 512; ++e) nk += keep[size_t(l)][size_t(e)];
-            if (nk) b.cache_vram = d.dev<uint8_t>(size_t(nk) * slot);
-            int i = 0;
+
+    auto load_layer = [&](int l, const std::vector<ExpertRef>& refs, TBlock* b0, TBlock* b1) {
+        TBlock* bs[2] = {b0, b1};
+        std::vector<const uint8_t*> table[2] = {std::vector<const uint8_t*>(512, nullptr),
+                                                std::vector<const uint8_t*>(512, nullptr)};
+        for (int g = 0; g < 2; ++g) {
+            bs[g]->cache_vram = dv[g].dev<uint8_t>(512ull * half_slot);
             for (int e = 0; e < 512; ++e) {
-                if ((e & 1) != g) {
-                    table[size_t(e)] = nullptr;
-                } else if (keep[size_t(l)][size_t(e)]) {
-                    uint8_t* dst = b.cache_vram + size_t(i++) * slot;
-                    d.q->memcpy(dst, store->expert(l, e), slot);
-                    table[size_t(e)] = dst;
-                    ++cached;
-                } else {
-                    table[size_t(e)] = store->expert(l, e);
-                }
+                table[g][size_t(e)] = bs[g]->cache_vram + size_t(e) * half_slot;
             }
-            b.slot_table = d.dev<const uint8_t*>(512);
-            d.q->memcpy(b.slot_table, table.data(), 512 * sizeof(void*)).wait();
+            bs[g]->slot_table = dv[g].dev<const uint8_t*>(512);
+            dv[g].q->memcpy(bs[g]->slot_table, table[g].data(), 512 * sizeof(void*));
         }
+
+        sycl::event prev_copy[2][2];
+        bool has_prev[2] = {false, false};
+        int cur_buf = 0;
+        for (int e0 = 0; e0 < 512; e0 += kBatch) {
+            const int cnt = std::min(kBatch, 512 - e0);
+            if (has_prev[cur_buf]) {
+                prev_copy[cur_buf][0].wait();
+                prev_copy[cur_buf][1].wait();
+            }
+            uint8_t* sb0 = stage[cur_buf][0];
+            uint8_t* sb1 = stage[cur_buf][1];
+            const int nthr = std::min(std::max(1, opt.load_threads), cnt);
+            std::atomic<int> next{0};
+            std::atomic<bool> failed{false};
+            std::vector<std::thread> pool;
+            for (int t = 0; t < nthr; ++t) {
+                pool.emplace_back([&] {
+                    for (int k = next++; k < cnt && !failed; k = next++) {
+                        const ExpertRef& er = refs[size_t(e0 + k)];
+                        if (!er.contiguous) { failed = true; break; }
+                        uint8_t* raw = raw_buf.data() + size_t(k) * full_slot;
+                        uint64_t done = 0;
+                        while (done < full_slot) {
+                            ssize_t r = ::pread(fds[size_t(er.shard)], raw + done, full_slot - done, off_t(er.file_offset + done));
+                            if (r <= 0) { failed = true; break; }
+                            done += uint64_t(r);
+                        }
+                        ::posix_fadvise(fds[size_t(er.shard)], off_t(er.file_offset), off_t(full_slot), POSIX_FADV_DONTNEED);
+                        if (failed) break;
+                        // Shard expert 50/50 into GPU0 (hidden 0..2047) and GPU1 (hidden 2048..4095)
+                        uint8_t* d0 = sb0 + size_t(k) * half_slot;
+                        uint8_t* d1 = sb1 + size_t(k) * half_slot;
+                        // w1: [4096][384] -> two halves of [2048][384] = 786432 bytes
+                        std::memcpy(d0 + 0, raw + 0, 786432);
+                        std::memcpy(d1 + 0, raw + 786432, 786432);
+                        // w1_scale: [4096][24] -> two halves of [2048][24] = 49152 bytes
+                        std::memcpy(d0 + 786432, raw + 1572864, 49152);
+                        std::memcpy(d1 + 786432, raw + 1572864 + 49152, 49152);
+                        // w2: [768][2048] -> per row split [1024] + [1024]
+                        for (int r = 0; r < 768; ++r) {
+                            const uint8_t* src_row = raw + 1671168 + size_t(r) * 2048;
+                            std::memcpy(d0 + 835584 + size_t(r) * 1024, src_row, 1024);
+                            std::memcpy(d1 + 835584 + size_t(r) * 1024, src_row + 1024, 1024);
+                        }
+                        // w2_scale: [768][128] -> per row split [64] + [64]
+                        for (int r = 0; r < 768; ++r) {
+                            const uint8_t* src_row = raw + 3244032 + size_t(r) * 128;
+                            std::memcpy(d0 + 1622016 + size_t(r) * 64, src_row, 64);
+                            std::memcpy(d1 + 1622016 + size_t(r) * 64, src_row + 64, 64);
+                        }
+                    }
+                });
+            }
+            for (auto& th : pool) th.join();
+            if (failed) throw std::runtime_error("tp direct loader: pread failed at layer " + std::to_string(l));
+
+            dv[0].q->memcpy(bs[0]->cache_vram + size_t(e0) * half_slot, sb0, size_t(cnt) * half_slot);
+            dv[1].q->memcpy(bs[1]->cache_vram + size_t(e0) * half_slot, sb1, size_t(cnt) * half_slot);
+            if (l < n_trunk) cached += uint64_t(cnt);
+            total_bytes += uint64_t(cnt) * full_slot;
+
+            prev_copy[cur_buf][0] = dv[0].q->ext_oneapi_submit_barrier();
+            prev_copy[cur_buf][1] = dv[1].q->ext_oneapi_submit_barrier();
+            has_prev[cur_buf] = true;
+            cur_buf ^= 1;
+        }
+        dv[0].q->wait();
+        dv[1].q->wait();
+    };
+
+    for (size_t bi = 0; bi < blk[0].size(); ++bi) {
+        if (blk[0][bi]->moe_ordinal < 0) continue;
+        const int l = blk[0][bi]->moe_ordinal;
+        load_layer(l, cat.experts[size_t(l)], blk[0][bi].get(), blk[1][bi].get());
     }
-    dv[0].q->wait();
-    dv[1].q->wait();
-    coverage = double(cached) / (double(nl) * 512);
+    if (has_mtp && !cat.mtp_experts.empty()) {
+        load_layer(n_trunk, cat.mtp_experts, mtp[0].get(), mtp[1].get());
+    }
+
+    for (int b = 0; b < 2; ++b)
+        for (int g = 0; g < 2; ++g) sycl::free(stage[b][g], *dv[0].q);
+    for (int fd : fds) ::close(fd);
+
+    coverage = double(cached) / (double(n_trunk) * 512.0);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (opt.verbose)
-        std::fprintf(stderr, "[tp] expert VRAM cache: %.1f%% of trunk experts (GPU0 %.2f GB, GPU1 %.2f GB used)\n", 100 * coverage,
-                     dv[0].vram / 1e9, dv[1].vram / 1e9);
+        std::fprintf(stderr,
+                     "[tp] direct-to-VRAM TP2-sharded %.2f GB (%d layers, %.1f%% trunk + %s MTP, 0%% EP imbalance) in %.1f s (%.2f GB/s) — "
+                     "GPU0 %.2f GB, GPU1 %.2f GB VRAM used\n",
+                     total_bytes / 1e9, n_total, 100.0 * coverage, has_mtp ? "100%" : "off", secs,
+                     total_bytes / (secs * 1e9), dv[0].vram / 1e9, dv[1].vram / 1e9);
 }
 
 TpEngine::TpEngine(const std::vector<sycl::queue*>& queues, const std::string& model_dir, const EngineOptions& opt)
@@ -476,16 +752,45 @@ TpEngine::TpEngine(const std::vector<sycl::queue*>& queues, const std::string& m
     m.ck = open_checkpoint(model_dir);
     m.cat = build_catalog(m.cfg, m.ck);
     if (m.cfg.vocab % 2) throw std::runtime_error("tp: odd vocab");
+    m.has_mtp = opt.mtp > 0 && !m.cat.mtp_experts.empty();
+    if (opt.mtp > 5) throw std::runtime_error("--tp --mtp depth is 1..5");
+    m.use_mail = (opt.tp_wire != "legacy");
+    m.use_bf16_wire = (opt.tp_wire != "fp32");
+    m.use_xmx_mt = (std::getenv("NEMO_TP_NO_XMX") == nullptr);
+    m.use_dedup_mt = (std::getenv("NEMO_TP_NO_DEDUP") == nullptr);
+    m.use_xmx_moe = (std::getenv("NEMO_TP_NO_XMX_MOE") == nullptr);
+
+    // Enable Level Zero P2P peer access when supported (verified on 2x Arc Pro B65!)
+    bool p2p = false;
+    if (m.use_mail && opt.tp_p2p) {
+        auto d0 = queues[0]->get_device();
+        auto d1 = queues[1]->get_device();
+        if (d0.ext_oneapi_can_access_peer(d1, sycl::ext::oneapi::peer_access::access_supported)) {
+            try {
+                d0.ext_oneapi_enable_peer_access(d1);
+                d1.ext_oneapi_enable_peer_access(d0);
+                p2p = true;
+            } catch (...) {
+                p2p = false;
+            }
+        }
+    }
+    m.dv[0].mail_is_p2p = p2p;
+    m.dv[1].mail_is_p2p = p2p;
+    if (opt.verbose)
+        std::fprintf(stderr, "[tp] comm=%s wire=%s mtp=%d tree=%d draft_vocab=%d lookup=%d xmx_mt=%d xmx_moe=%d dedup=%d\n",
+                     m.use_mail ? (p2p ? "P2P-mailbox" : "host-mailbox") : "legacy-host",
+                     m.use_mail ? (m.use_bf16_wire ? "bf16" : "fp32") : "fp32",
+                     m.has_mtp ? opt.mtp : 0, opt.tp_tree, opt.draft_vocab, opt.lookup,
+                     int(m.use_xmx_mt), int(m.use_xmx_moe), int(m.use_dedup_mt));
+
     const auto t0 = std::chrono::steady_clock::now();
     m.load();
     if (opt.verbose)
-        std::fprintf(stderr, "[tp] tensor-parallel dense weights loaded in %.1f s: GPU0 %.2f GB, GPU1 %.2f GB\n",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.dv[0].vram / 1e9,
-                     m.dv[1].vram / 1e9);
-    m.store = std::make_unique<ExpertStore>(queues[0]->get_context(), m.cat, m.ck, false);
-    const auto ls = m.store->load(opt.load_threads);
-    if (opt.verbose) std::fprintf(stderr, "[tp] experts in pinned host memory: %.2f GB in %.1f s\n", ls.bytes / 1e9, ls.seconds);
-    m.build_cache();
+        std::fprintf(stderr, "[tp] dense weights loaded in %.1f s: GPU0 %.2f GB, GPU1 %.2f GB\n",
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                     m.dv[0].vram / 1e9, m.dv[1].vram / 1e9);
+    m.load_experts_direct();
     reset();
 }
 
@@ -494,14 +799,21 @@ TpEngine::~TpEngine() {
     p_->dv[0].q->wait();
     p_->dv[1].q->wait();
     p_->graphs.clear();
+    p_->mtp_graphs.clear();
 }
 
 int TpEngine::pos() const { return p_->pos; }
 double TpEngine::coverage() const { return p_->coverage; }
+const SpecStats& TpEngine::spec_stats() const { return p_->spec; }
 
 void TpEngine::reset() {
     Impl& m = *p_;
     m.pos = 0;
+    m.pend_p0 = 0;
+    m.pend_m = 0;
+    m.pend_tok.clear();
+    m.hist.clear();
+    m.spec = {};
     for (int g = 0; g < 2; ++g) {
         m.dv[g].q->wait();
         m.dv[g].kvseq.release(m.dv[g].kv);
@@ -514,9 +826,8 @@ void TpEngine::reset() {
     }
 }
 
-// One GPU's half of the token forward (same structure as Engine::submit_segment for a single
-// segment, with an all-reduce before every residual write).
-void TpEngine::Impl::submit(int g, int ngrid, std::vector<std::pair<const char*, sycl::event>>* evs) {
+void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use_tree,
+                               std::vector<std::pair<const char*, sycl::event>>* evs) {
     auto P = [&](const char* cat, sycl::event e) {
         if (evs) evs->emplace_back(cat, std::move(e));
     };
@@ -526,155 +837,837 @@ void TpEngine::Impl::submit(int g, int ngrid, std::vector<std::pair<const char*,
     auto& bl = blk[g];
     const float eps = cfg.norm_eps;
     const bool sparse = ngrid > k::mqa::kTopK;
+    const int ldu = (M == 1 ? D : kRed);
+
     q.memcpy(d.mqs->n, n_host, sizeof(int32_t));
-    q.memcpy(d.epoch, epoch_host, sizeof(int32_t));
-    P("misc", k::embed_wide(q, embed_host, tok_host, d.S));
+    if (use_tree) {
+        q.memcpy(d.tree_parent, tree_parent_host, size_t(M) * sizeof(int32_t));
+        q.memcpy(d.tree_mask, tree_mask_host, size_t(M) * sizeof(uint32_t));
+        q.memcpy(d.tree_base, tree_base_host, sizeof(int32_t));
+    }
+    if (!use_mail) q.memcpy(d.epoch, epoch_host, sizeof(int32_t));
+    P("misc", k::embed_wide(q, embed_host, tok_host, d.S, D, M));
+
     int red = 0;
-    auto AR = [&](float* x, int n) {
-        const size_t o = size_t(red) * k::tp::kMaxReduce;
-        P("allreduce", k::allreduce2(q, x, n, d.red_host + o, peer.red_host + o, d.flag, peer.flag, d.epoch, red, err_host));
+    auto AR = [&](float* x, int n, int ld) {
+        if (use_mail) {
+            const size_t off = size_t(red) * kMaxM * k::tp::kMaxReduce;
+            P("allreduce", k::allreduce2_fast(q, x, n, ld, M, d.mail_inbox + off, peer.mail_inbox + off, err_host, use_bf16_wire));
+        } else {
+            if (M != 1) throw std::runtime_error("legacy allreduce only supports M=1");
+            const size_t o = size_t(red) * k::tp::kMaxReduce;
+            P("allreduce", k::allreduce2(q, x, n, d.red_host + o, peer.red_host + o, d.flag, peer.flag, d.epoch, red, err_host));
+        }
         ++red;
     };
+
     const k::ReadCoef ro{{readout[0], readout[1], readout[2]}};
     const int nb = int(bl.size());
+    auto MM = [&](const char* cat, const Mat& mat, const float* x, float* y, int ldy) {
+        if (M == 1) {
+            P(cat, mat.gemv(q, x, y));
+        } else if (use_xmx_mt && (mat.qs || mat.q4) && mat.dT) {
+            P("act q8", k::quantize_act_q8(q, x, mat.K, M, mat.K, d.aq));
+            P(cat, mat.mm_xmx(q, d.aq, y, ldy));
+        } else {
+            P(cat, mat.mm(q, x, M, y, ldy));
+        }
+    };
     auto write_then_next = [&](const k::WriteCoef& wc, const float* u2, int bi) {
         if (bi + 1 < nb) {
             TBlock& n = *bl[size_t(bi + 1)];
             if (n.moe_ordinal >= 0)
                 P("residual", k::wide_write_read(q, d.S, wc, d.u, u2, n.attn_read, n.attn_norm, d.x, true, n.moe_read, n.moe_pre_norm, d.r,
-                                                 D, eps));
+                                                 D, eps, M, ldu));
             else
-                P("residual", k::wide_write_read(q, d.S, wc, d.u, u2, n.attn_read, n.attn_norm, d.x, false, {}, nullptr, nullptr, D, eps));
+                P("residual", k::wide_write_read(q, d.S, wc, d.u, u2, n.attn_read, n.attn_norm, d.x, false, {}, nullptr, nullptr, D, eps, M, ldu));
         } else {
-            P("residual", k::wide_write_read(q, d.S, wc, d.u, u2, ro, final_norm[g], d.x, false, {}, nullptr, nullptr, D, eps));
+            P("residual", k::wide_write_read(q, d.S, wc, d.u, u2, ro, final_norm[g], d.x, false, {}, nullptr, nullptr, D, eps, M, ldu));
         }
     };
+
     for (int bi = 0; bi < nb; ++bi) {
         TBlock& b = *bl[size_t(bi)];
         const bool moe = b.moe_ordinal >= 0;
         if (bi == 0) {
-            if (moe) P("residual", k::wide_read_norm(q, d.S, b.moe_read, b.moe_pre_norm, d.r, D, eps));
-            P("residual", k::wide_read_norm(q, d.S, b.attn_read, b.attn_norm, d.x, D, eps));
+            if (moe) P("residual", k::wide_read_norm(q, d.S, b.moe_read, b.moe_pre_norm, d.r, D, eps, {}, M));
+            P("residual", k::wide_read_norm(q, d.S, b.attn_read, b.attn_norm, d.x, D, eps, {}, M));
         }
+
         if (moe) {
-            P("router", b.gate_down.gemv(q, d.r, d.gz));
-            P("router", k::router_topk(q, d.gz, b.router_bias, cfg.routed_scale, d.ids, d.gw, d.host_ids, d.host_w, {}, b.slot_table, d.slots));
+            MM("router", b.gate_down, d.r, d.gz, 1280);
+            P("router", k::router_topk(q, d.gz, b.router_bias, cfg.routed_scale, d.ids, d.gw, nullptr, nullptr, {}, b.slot_table, d.slots, M, 1280));
         }
+
         if (b.spec.mixer == MixerKind::GDP) {
-            P("gdp gemv", b.gdp_proj.gemv(q, d.x, d.proj));
-            P("gdp core", k::gdp_decode<NHG>(q, d.proj, b.gdp_state, b.gdp_conv, b.gdp_small, d.mix));
-            P("gdp gemv", b.gdp_wo.gemv(q, d.mix, d.u));
+            MM("gdp gemv", b.gdp_proj, d.x, d.proj, GL::kProjRows);
+            P("gdp core", k::gdp_decode<NHG>(q, d.proj, b.gdp_state, b.gdp_conv, b.gdp_small, d.mix, {}, M,
+                                             GL::kProjRows, GL::kGate,
+                                             save_snap ? b.snap_state : nullptr,
+                                             save_snap ? b.snap_conv : nullptr,
+                                             use_tree ? d.tree_parent : nullptr));
+            MM("gdp gemv", b.gdp_wo, d.mix, d.u, ldu);
         } else {
-            P("attn gemv", b.attn_qkvi.gemv(q, d.x, d.proj));
+            MM("attn gemv", b.attn_qkvi, d.x, d.proj, kAttnRows);
             const k::KvView kvv = d.kv.view(d.kvseq.table(), b.kv_layer);
-            P("attn core", k::attn_store_kv<NHA>(q, d.proj, b.idx_kn_w, b.idx_kn_b, cfg.dsa_norm_eps, kvv, d.mqs->n, d.wi));
+            P("attn core", k::attn_store_kv<NHA>(q, d.proj, b.idx_kn_w, b.idx_kn_b, cfg.dsa_norm_eps, kvv, d.mqs->n, d.wi, M, kAttnRows));
             if (sparse) {
-                P("attn core", k::layernorm(q, d.x, b.idx_qn_w, b.idx_qn_b, d.xn, D, cfg.dsa_norm_eps));
-                P("attn gemv", b.idx_wq_b.gemv(q, d.xn, d.qi));
+                P("attn core", k::layernorm(q, d.x, b.idx_qn_w, b.idx_qn_b, d.xn, D, cfg.dsa_norm_eps, M));
+                MM("attn gemv", b.idx_wq_b, d.xn, d.qi, 512);
             }
-            P("attn core", k::sparse_mqa_decode<NHA>(q, d.proj, d.qi, d.wi, kvv, ngrid, *d.mqs, d.mix));
-            P("attn gemv", b.attn_wo.gemv(q, d.mix, d.u));
+            P("attn core", k::sparse_mqa_decode<NHA>(q, d.proj, d.qi, d.wi, kvv, ngrid, *d.mqs, d.mix, {}, M, kAttnRows, 512, NHA * k::mqa::kD,
+                                                     use_tree ? d.tree_mask : nullptr, use_tree ? d.tree_base : nullptr));
+            MM("attn gemv", b.attn_wo, d.mix, d.u, ldu);
         }
-        AR(d.u, D);
+        AR(d.u, D, ldu);
+
         if (b.spec.ffn == FfnKind::None) {
             write_then_next(b.attn_write, nullptr, bi);
             continue;
         }
-        P("residual", k::wide_write_read(q, d.S, b.attn_write, d.u, nullptr, b.ffn_read, b.ffn_norm, d.h, false, {}, nullptr, nullptr, D, eps));
+
+        P("residual", k::wide_write_read(q, d.S, b.attn_write, d.u, nullptr, b.ffn_read, b.ffn_norm, d.h, false, {}, nullptr, nullptr, D, eps, M, ldu));
+
         if (b.spec.ffn == FfnKind::Dense) {
-            P("dense ffn", b.ffn_w1.gemv(q, d.h, d.t));
-            P("act", k::clamped_relu2_inplace(q, d.t, b.ffn_hidden, cfg.act_clamp));
-            P("dense ffn", b.ffn_w2.gemv(q, d.t, d.u));
-            AR(d.u, D);
+            MM("dense ffn", b.ffn_w1, d.h, d.t, b.ffn_hidden);
+            P("act", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
+            MM("dense ffn", b.ffn_w2, d.t, d.u, ldu);
+            AR(d.u, D, ldu);
             write_then_next(b.ffn_write, nullptr, bi);
         } else {
-            P("shared expert", b.sh_w1.gemv(q, d.h, d.t));
-            P("act", k::clamped_relu2_inplace(q, d.t, b.ffn_hidden, cfg.act_clamp));
-            P("shared expert", b.sh_w2.gemv(q, d.t, d.u));
-            P("routed experts", k::expert_up_mxfp4_v3<16, 3>(q, d.slots, cfg.experts_per_tok, d.gz + 512, d.eh));
-            P("routed experts", k::expert_down_mxfp4_v2<4>(q, d.slots, cfg.experts_per_tok, d.eh, d.gw, d.u + D));
-            AR(d.u, kRed);
-            P("routed experts", k::rmsnorm(q, d.u + D, b.routed_norm, d.yn768, 768, eps));
-            P("routed experts", b.latent_up.gemv(q, d.yn768, d.u2));
+            MM("shared expert", b.sh_w1, d.h, d.t, b.ffn_hidden);
+            P("act", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
+            MM("shared expert", b.sh_w2, d.t, d.u, ldu);
+            if (M == 1) {
+                P("routed experts", k::expert_up_half_v3<16, 3>(q, d.slots, cfg.experts_per_tok, d.gz + 512, d.eh));
+                P("routed experts", k::expert_down_half_v3<4, 4>(q, d.slots, cfg.experts_per_tok, d.eh, d.gw, d.u + D));
+            } else if (use_xmx_moe && use_dedup_mt) {
+                const int maxU = std::min(k::kTreeMaxU, M * cfg.experts_per_tok);
+                P("routed experts", k::expert_dedupe_tree(q, d.ids, d.gw, d.slots, M, cfg.experts_per_tok, d.uSlots, d.uG, d.uMask, d.uN));
+                P("routed experts", k::pack_act_f16_eo(q, d.gz + 512, 1280, M, 768, d.zVnni));
+                P("routed experts", k::expert_up_half_xmx32(q, d.uSlots, d.uN, maxU, d.zVnni, d.hVnni, cfg.act_clamp, M));
+                P("routed experts", k::expert_down_half_xmx32<2, 4>(q, d.uSlots, d.uN, d.uMask, maxU, d.hVnni, M, k::kTreeTok, d.yPart));
+                P("routed experts", k::expert_down_combine_tree(q, d.yPart, d.uG, d.uN, M, d.u + D, kRed));
+            } else if (use_dedup_mt && M <= k::kMtTok) {
+                const int maxU = M * cfg.experts_per_tok;
+                P("routed experts", k::expert_dedupe_mask(q, d.ids, d.gw, d.slots, M, cfg.experts_per_tok, d.uSlots, d.uG, d.uMask, d.uN));
+                P("routed experts", k::expert_up_half_mt<8, 3>(q, d.uSlots, d.uN, d.uMask, maxU, d.gz + 512, 1280, M, d.eh));
+                P("routed experts", k::expert_down_half_part<4, 4>(q, d.uSlots, d.uN, d.uMask, maxU, d.eh, M, d.yPart));
+                P("routed experts", k::expert_down_combine(q, d.yPart, d.uG, d.uN, M, d.u + D, kRed));
+            } else {
+                for (int m = 0; m < M; ++m) {
+                    P("routed experts", k::expert_up_half_v3<16, 3>(q, d.slots + size_t(m) * 16, cfg.experts_per_tok,
+                                                                    d.gz + size_t(m) * 1280 + 512, d.eh));
+                    P("routed experts", k::expert_down_half_v3<4, 4>(q, d.slots + size_t(m) * 16, cfg.experts_per_tok,
+                                                                     d.eh, d.gw + size_t(m) * 16, d.u + size_t(m) * kRed + D));
+                }
+            }
+            AR(d.u, kRed, kRed);
+            P("routed experts", k::rmsnorm(q, d.u + D, b.routed_norm, d.yn768, 768, eps, M, kRed));
+            MM("routed experts", b.latent_up, d.yn768, d.u2, D);
             write_then_next(b.ffn_write, d.u2, bi);
         }
     }
-    if (red > k::tp::kMaxCalls) throw std::runtime_error("tp: too many all-reduces per token");
-    P("lm head", lm[g].gemv(q, d.x, d.logits));
-    P("lm head", k::argmax_key(q, d.logits, cfg.vocab / 2, g * (cfg.vocab / 2), d.argmax_part, key_host + g * 8));
+    if (red > kMailSlots) throw std::runtime_error("tp: exceeded mailbox slots");
+
+    // Final readout norm was already fused into the last block's write_then_next -> d.x!
+    if (has_mtp && g == 1) {
+        P("misc", k::copy_f32(q, d.x, d.pHm, size_t(M) * D));
+    }
+    const int vh = cfg.vocab / 2;
+    if (M == 1) {
+        P("lm head", lm[g].gemv(q, d.x, d.logits));
+        P("lm head", k::argmax_key(q, d.logits, vh, g * vh, d.argmax_part, key_host + g * 32));
+    } else {
+        MM("lm head", lm[g], d.x, d.logits, vh);
+        P("lm head", k::argmax_key_rows(q, d.logits, vh, vh, g * vh, M, d.argmax_part, key_host + g * 32));
+    }
 }
 
-int32_t TpEngine::step(int32_t token, std::vector<float>* logits_out) {
-    Impl& m = *p_;
+void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool use_mtp_h, bool top2, bool use_tree,
+                                std::vector<std::pair<const char*, sycl::event>>* evs) {
+    auto P = [&](const char* cat, sycl::event e) {
+        if (evs) evs->emplace_back(cat, std::move(e));
+    };
+    TDev& d = dv[g];
+    TDev& peer = dv[1 - g];
+    sycl::queue& q = *d.q;
+    TBlock& b = *mtp[g];
+    const float eps = cfg.norm_eps;
+    const bool sparse = ngrid > k::mqa::kTopK;
+
+    q.memcpy(d.mqs->n, mtp_n_host, sizeof(int32_t));
+    if (use_tree) {
+        q.memcpy(d.tree_mask, mtp_tree_mask_host, size_t(M) * sizeof(uint32_t));
+        q.memcpy(d.tree_base, tree_base_host + 1, sizeof(int32_t));
+    }
+    // Start MTP mailbox slots at 80 (disjoint from trunk 0..71)
+    int red = 80;
+    auto AR = [&](float* x, int n, int ld) {
+        const size_t off = size_t(red) * kMaxM * k::tp::kMaxReduce;
+        P("mtp ar", k::allreduce2_fast(q, x, n, ld, M, d.mail_inbox + off, peer.mail_inbox + off, err_host, use_bf16_wire));
+        ++red;
+    };
+    auto MM = [&](const char* cat, const Mat& mat, const float* x, float* y, int ldy) {
+        if (M == 1) {
+            P(cat, mat.gemv(q, x, y));
+        } else if (use_xmx_mt && (mat.qs || mat.q4) && mat.dT) {
+            P("mtp act q8", k::quantize_act_q8(q, x, mat.K, M, mat.K, d.aq));
+            P(cat, mat.mm_xmx(q, d.aq, y, ldy));
+        } else {
+            P(cat, mat.mm(q, x, M, y, ldy));
+        }
+    };
+
+    // 1) Sharded mtp_linear: GPU0 does embed half, GPU1 does hidden half -> 1 P2P allreduce!
+    if (g == 0) {
+        P("mtp", k::embed_rows(q, embed_host, mtp_tok_host, d.u2, D, M));
+        P("mtp", k::rmsnorm(q, d.u2, mtp_norm_in[0], d.mtp_in, D, eps, M));
+    } else {
+        const float* Hsrc = use_mtp_h ? d.mtp_h : d.mtpH;
+        P("mtp", k::rmsnorm(q, Hsrc, mtp_norm_in[1], d.mtp_in, D, eps, M));
+    }
+    MM("mtp", mtp_linear_half[g], d.mtp_in, d.mtpX, D);
+    AR(d.mtpX, D, D);
+
+    // 2) Pre-attention shortcut MoE routing
+    P("mtp", k::rmsnorm(q, d.mtpX, b.moe_pre_norm, d.r, D, eps, M));
+    MM("mtp", b.gate_down, d.r, d.gz, 1280);
+    P("mtp", k::router_topk(q, d.gz, b.router_bias, cfg.routed_scale, d.ids, d.gw, nullptr, nullptr, {}, b.slot_table, d.slots, M, 1280));
+
+    // 3) Attention mixer (8 Q heads/GPU, 1 replicated KV head)
+    P("mtp", k::rmsnorm(q, d.mtpX, b.attn_norm, d.x, D, eps, M));
+    MM("mtp", b.attn_qkvi, d.x, d.proj, kAttnRows);
+    const k::KvView kvv = d.kv.view(d.kvseq.table(), b.kv_layer);
+    P("mtp", k::attn_store_kv<NHA>(q, d.proj, b.idx_kn_w, b.idx_kn_b, cfg.dsa_norm_eps, kvv, d.mqs->n, d.wi, M, kAttnRows));
+    if (sparse) {
+        P("mtp", k::layernorm(q, d.x, b.idx_qn_w, b.idx_qn_b, d.xn, D, cfg.dsa_norm_eps, M));
+        MM("mtp", b.idx_wq_b, d.xn, d.qi, 512);
+    }
+    P("mtp", k::sparse_mqa_decode<NHA>(q, d.proj, d.qi, d.wi, kvv, ngrid, *d.mqs, d.mix, {}, M, kAttnRows, 512, NHA * k::mqa::kD,
+                                       use_tree ? d.tree_mask : nullptr, use_tree ? d.tree_base : nullptr));
+    MM("mtp", b.attn_wo, d.mix, d.u, D);
+    AR(d.u, D, D);
+    P("mtp", k::add_rows(q, d.mtpX, d.u, nullptr, d.mtpX, size_t(M) * D));
+
+    // 4) Shared expert + TP2 half-expert MXFP4 routed experts (100% resident in VRAM, 0% imbalance!)
+    P("mtp", k::rmsnorm(q, d.mtpX, b.ffn_norm, d.h, D, eps, M));
+    MM("mtp", b.sh_w1, d.h, d.t, b.ffn_hidden);
+    P("mtp", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
+    MM("mtp", b.sh_w2, d.t, d.u, M == 1 ? D : kRed);
+    if (M == 1) {
+        P("mtp", k::expert_up_half_v3<16, 3>(q, d.slots, cfg.experts_per_tok, d.gz + 512, d.eh));
+        P("mtp", k::expert_down_half_v3<4, 4>(q, d.slots, cfg.experts_per_tok, d.eh, d.gw, d.u + D));
+    } else if (use_xmx_moe && use_dedup_mt) {
+        const int maxU = std::min(k::kTreeMaxU, M * cfg.experts_per_tok);
+        P("mtp", k::expert_dedupe_tree(q, d.ids, d.gw, d.slots, M, cfg.experts_per_tok, d.uSlots, d.uG, d.uMask, d.uN));
+        P("mtp", k::pack_act_f16_eo(q, d.gz + 512, 1280, M, 768, d.zVnni));
+        P("mtp", k::expert_up_half_xmx32(q, d.uSlots, d.uN, maxU, d.zVnni, d.hVnni, cfg.act_clamp, M));
+        P("mtp", k::expert_down_half_xmx32<2, 4>(q, d.uSlots, d.uN, d.uMask, maxU, d.hVnni, M, k::kTreeTok, d.yPart));
+        P("mtp", k::expert_down_combine_tree(q, d.yPart, d.uG, d.uN, M, d.u + D, kRed));
+    } else if (use_dedup_mt && M <= k::kMtTok) {
+        const int maxU = M * cfg.experts_per_tok;
+        P("mtp", k::expert_dedupe_mask(q, d.ids, d.gw, d.slots, M, cfg.experts_per_tok, d.uSlots, d.uG, d.uMask, d.uN));
+        P("mtp", k::expert_up_half_mt<8, 3>(q, d.uSlots, d.uN, d.uMask, maxU, d.gz + 512, 1280, M, d.eh));
+        P("mtp", k::expert_down_half_part<4, 4>(q, d.uSlots, d.uN, d.uMask, maxU, d.eh, M, d.yPart));
+        P("mtp", k::expert_down_combine(q, d.yPart, d.uG, d.uN, M, d.u + D, kRed));
+    } else {
+        for (int m = 0; m < M; ++m) {
+            P("mtp", k::expert_up_half_v3<16, 3>(q, d.slots + size_t(m) * 16, cfg.experts_per_tok,
+                                                 d.gz + size_t(m) * 1280 + 512, d.eh));
+            P("mtp", k::expert_down_half_v3<4, 4>(q, d.slots + size_t(m) * 16, cfg.experts_per_tok,
+                                                  d.eh, d.gw + size_t(m) * 16, d.u + size_t(m) * kRed + D));
+        }
+    }
+    AR(d.u, kRed, kRed);
+    if (M == 1) {
+        P("mtp", k::rmsnorm(q, d.u + D, b.routed_norm, d.yn768, 768, eps));
+        P("mtp", b.latent_up.gemv(q, d.yn768, d.u2));
+        P("mtp", k::add_rows(q, d.mtpX, d.u, d.u2, d.mtpX, D));
+    } else {
+        P("mtp", k::rmsnorm(q, d.u + D, b.routed_norm, d.yn768, 768, eps, M, kRed));
+        MM("mtp", b.latent_up, d.yn768, d.u2, D);
+        for (int m = 0; m < M; ++m)
+            P("mtp", k::add_rows(q, d.mtpX + size_t(m) * D, d.u + size_t(m) * kRed, d.u2 + size_t(m) * D, d.mtpX + size_t(m) * D, D));
+    }
+
+    if (!do_logits) return;
+    const int n_out = use_tree ? M : 1;
+    if (use_tree) {
+        P("mtp", k::rmsnorm(q, d.mtpX, mtp_norm[g], d.mtp_h, D, eps, M));
+    } else {
+        P("mtp", k::rmsnorm(q, d.mtpX + size_t(M - 1) * D, mtp_norm[g], d.mtp_h, D, eps));
+    }
+    const int vhalf = (draft_vocab > 0) ? (draft_vocab / 2) : (cfg.vocab / 2);
+    float* log_ptr = (draft_vocab > 0) ? d.mtp_logits : d.logits;
+    const Mat& head = (draft_vocab > 0) ? lm_draft[g] : lm[g];
+    if (n_out == 1) {
+        P("mtp lm head", head.gemv(q, d.mtp_h, log_ptr));
+    } else if (use_xmx_mt && (head.qs || head.q4) && head.dT) {
+        P("mtp act q8", k::quantize_act_q8(q, d.mtp_h, D, n_out, D, d.aq));
+        P("mtp lm head", head.mm_xmx(q, d.aq, log_ptr, vhalf));
+    } else {
+        P("mtp lm head", head.mm(q, d.mtp_h, n_out, log_ptr, vhalf));
+    }
+    if (top2) {
+        P("mtp lm head", k::top2_key_rows(q, log_ptr, vhalf, vhalf, g * vhalf, n_out, d.argmax_part, mtp_key_host + g * 16));
+    } else if (n_out == 1) {
+        P("mtp lm head", k::argmax_key(q, log_ptr, vhalf, g * vhalf, d.argmax_part, mtp_key_host + g * 16));
+    } else {
+        P("mtp lm head", k::argmax_key_rows(q, log_ptr, vhalf, vhalf, g * vhalf, n_out, d.argmax_part, mtp_key_host + g * 16));
+    }
+}
+
+void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tree, std::vector<float>* last_logits_out, int32_t* out_toks) {
     namespace sexp = sycl::ext::oneapi::experimental;
-    if (m.pos >= m.opt.ctx) throw std::runtime_error("context full");
-    const int n = m.pos + 1;
-    for (int g = 0; g < 2; ++g) m.dv[g].kvseq.ensure(m.dv[g].kv, n);
-    *m.tok_host = token;
-    *m.n_host = n;
-    *m.epoch_host = ++m.epoch;
-    const bool use_graph = m.opt.graphs && !m.opt.profile;
-    const int ngrid = use_graph ? m.grid_bucket(n) : n;
+    const int n0 = base_pos + 1;
+    const int nmax = base_pos + M;
+    for (int g = 0; g < 2; ++g) dv[g].kvseq.ensure(dv[g].kv, nmax);
+    *n_host = n0;
+    *epoch_host = ++epoch;
+    const bool use_graph = opt.graphs && !opt.profile;
+    const int ngrid = use_graph ? grid_bucket(nmax) : nmax;
     std::vector<std::pair<const char*, sycl::event>> evs;
     sycl::event done[2];
     if (use_graph) {
-        auto it = m.graphs.find(ngrid);
-        if (it == m.graphs.end()) {
-            const auto t0 = std::chrono::steady_clock::now();
-            std::vector<sexp::command_graph<sexp::graph_state::executable>> arr;
+        const auto gkey = std::make_tuple(M, ngrid, (int(save_snap) << 1) | int(use_tree));
+        auto it = graphs.find(gkey);
+        if (it == graphs.end()) {
+            std::vector<ExecGraph> arr;
             for (int g = 0; g < 2; ++g) {
-                sycl::queue& q = *m.dv[g].q;
+                sycl::queue& q = *dv[g].q;
                 sexp::command_graph<sexp::graph_state::modifiable> gr(q.get_context(), q.get_device());
                 gr.begin_recording(q);
-                m.submit(g, ngrid, nullptr);
+                submit_mt(g, M, ngrid, save_snap, use_tree, nullptr);
                 gr.end_recording(q);
                 arr.push_back(gr.finalize());
             }
-            if (m.opt.verbose)
-                std::fprintf(stderr, "[tp] recorded token graphs for attention grid %d in %.1f ms\n", ngrid,
-                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-            it = m.graphs.emplace(ngrid, std::move(arr)).first;
+            it = graphs.emplace(gkey, std::move(arr)).first;
         }
-        for (int g = 0; g < 2; ++g) done[g] = m.dv[g].q->ext_oneapi_graph(it->second[size_t(g)]);
+        for (int g = 0; g < 2; ++g) done[g] = dv[g].q->ext_oneapi_graph(it->second[size_t(g)]);
     } else {
         for (int g = 0; g < 2; ++g) {
-            m.submit(g, ngrid, m.opt.profile ? &evs : nullptr);
-            done[g] = m.dv[g].q->ext_oneapi_submit_barrier();
+            submit_mt(g, M, ngrid, save_snap, use_tree, opt.profile ? &evs : nullptr);
+            done[g] = dv[g].q->ext_oneapi_submit_barrier();
         }
     }
     done[0].wait();
     done[1].wait();
-    if (*m.err_host) {
-        *m.err_host = 0;
-        if (++m.timeouts <= 3) std::fprintf(stderr, "[tp] WARNING: all-reduce timed out (token %d)\n", m.pos);
+    if (*err_host) {
+        *err_host = 0;
+        if (++timeouts <= 3) std::fprintf(stderr, "[tp] WARNING: all-reduce timed out (pos %d, M=%d)\n", pos, M);
     }
-    const uint64_t key = std::max(m.key_host[0], m.key_host[8]);
-    if (logits_out) {
-        const size_t vh = size_t(m.cfg.vocab / 2);
-        logits_out->resize(2 * vh);
-        m.dv[0].q->memcpy(logits_out->data(), m.dv[0].logits, vh * 4);
-        m.dv[1].q->memcpy(logits_out->data() + vh, m.dv[1].logits, vh * 4);
-        m.dv[0].q->wait();
-        m.dv[1].q->wait();
+    for (int m = 0; m < M; ++m) {
+        const uint64_t key = std::max(key_host[m], key_host[32 + m]);
+        out_toks[m] = k::argmax_key_index(key);
     }
-    if (m.opt.profile) {
+    if (last_logits_out) {
+        const size_t vh = size_t(cfg.vocab / 2);
+        last_logits_out->resize(2 * vh);
+        dv[0].q->memcpy(last_logits_out->data(), dv[0].logits + size_t(M - 1) * vh, vh * 4);
+        dv[1].q->memcpy(last_logits_out->data() + vh, dv[1].logits + size_t(M - 1) * vh, vh * 4);
+        dv[0].q->wait();
+        dv[1].q->wait();
+    }
+    if (opt.profile) {
         for (auto& [cat, e] : evs) {
             const double us = double(e.get_profiling_info<sycl::info::event_profiling::command_end>() -
                                      e.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-3;
-            auto& s = m.prof[cat];
+            auto& s = prof[cat];
             s.first += us;
             s.second += 1;
         }
-        ++m.prof_steps;
+        ++prof_steps;
     }
+}
+
+void TpEngine::Impl::run_mtp_ex(int M, int p0, bool do_logits, bool use_mtp_h, bool top2, bool use_tree,
+                                int32_t* top1_out, int32_t* top2_out) {
+    namespace sexp = sycl::ext::oneapi::experimental;
+    const int n0 = p0 + 1;
+    const int nmax = p0 + M;
+    for (int g = 0; g < 2; ++g) dv[g].kvseq.ensure(dv[g].kv, nmax);
+    *mtp_n_host = n0;
+    const bool use_graph = opt.graphs && !opt.profile;
+    const int ngrid = use_graph ? grid_bucket(nmax) : nmax;
+    std::vector<std::pair<const char*, sycl::event>> evs;
+    sycl::event done[2];
+    if (use_graph) {
+        const int flags = (int(do_logits) << 3) | (int(use_mtp_h) << 2) | (int(top2) << 1) | int(use_tree);
+        const auto gkey = std::make_tuple(M, ngrid, flags);
+        auto it = mtp_graphs.find(gkey);
+        if (it == mtp_graphs.end()) {
+            std::vector<ExecGraph> arr;
+            for (int g = 0; g < 2; ++g) {
+                sycl::queue& q = *dv[g].q;
+                sexp::command_graph<sexp::graph_state::modifiable> gr(q.get_context(), q.get_device());
+                gr.begin_recording(q);
+                submit_mtp(g, M, ngrid, do_logits, use_mtp_h, top2, use_tree, nullptr);
+                gr.end_recording(q);
+                arr.push_back(gr.finalize());
+            }
+            it = mtp_graphs.emplace(gkey, std::move(arr)).first;
+        }
+        for (int g = 0; g < 2; ++g) done[g] = dv[g].q->ext_oneapi_graph(it->second[size_t(g)]);
+    } else {
+        for (int g = 0; g < 2; ++g) {
+            submit_mtp(g, M, ngrid, do_logits, use_mtp_h, top2, use_tree, opt.profile ? &evs : nullptr);
+            done[g] = dv[g].q->ext_oneapi_submit_barrier();
+        }
+    }
+    done[0].wait();
+    done[1].wait();
+    if (opt.profile) {
+        for (auto& [cat, e] : evs) {
+            const double us = double(e.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                                     e.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-3;
+            auto& s = prof[cat];
+            s.first += us;
+            s.second += 1;
+        }
+    }
+    if (!do_logits) return;
+    const int n_out = use_tree ? M : 1;
+    if (top2) {
+        for (int r = 0; r < n_out; ++r) {
+            uint64_t ks[4] = {mtp_key_host[r * 2 + 0], mtp_key_host[r * 2 + 1],
+                              mtp_key_host[16 + r * 2 + 0], mtp_key_host[16 + r * 2 + 1]};
+            std::sort(ks, ks + 4, [](uint64_t a, uint64_t b) { return a > b; });
+            top1_out[r] = k::argmax_key_index(ks[0]);
+            if (top2_out) top2_out[r] = k::argmax_key_index(ks[1]);
+        }
+    } else {
+        for (int r = 0; r < n_out; ++r) {
+            const uint64_t key = std::max(mtp_key_host[r], mtp_key_host[16 + r]);
+            top1_out[r] = k::argmax_key_index(key);
+        }
+    }
+}
+
+int TpEngine::Impl::choose_depth() const {
+    const int maxD = std::clamp(opt.mtp, 1, 5);
+    if (maxD == 1 || spec.rounds < 10) return maxD;
+    int best = maxD;
+    double best_rate = 0.0;
+    for (int d = 1; d <= maxD; ++d) {
+        double expected = 1.0, prod = 1.0;
+        for (int j = 0; j < d; ++j) {
+            prod *= spec_p[j];
+            expected += prod;
+        }
+        const double c = spec_cost[d - 1] > 0.0 ? spec_cost[d - 1] : (spec_cost[maxD - 1] > 0.0 ? spec_cost[maxD - 1] * (0.65 + 0.35 * d / maxD) : double(d));
+        const double rate = expected / c;
+        if (rate > best_rate) {
+            best_rate = rate;
+            best = d;
+        }
+    }
+    return best;
+}
+
+std::vector<int32_t> TpEngine::Impl::suffix_lookup(int max_d) const {
+    const int L = opt.lookup;
+    if (L <= 0 || int(hist.size()) < L + 2) return {};
+    const size_t n = hist.size();
+    // Search most recent matching N-gram of length L in hist[0..n-L-1]
+    for (size_t i = n - L - 1; ; --i) {
+        bool match = true;
+        for (int k = 0; k < L; ++k) {
+            if (hist[i + size_t(k)] != hist[n - size_t(L) + size_t(k)]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            std::vector<int32_t> out;
+            const size_t avail = std::min<size_t>(size_t(max_d), n - (i + size_t(L)));
+            for (size_t k = 0; k < avail; ++k) out.push_back(hist[i + size_t(L) + k]);
+            if (int(out.size()) >= 2) return out;
+        }
+        if (i == 0) break;
+    }
+    return {};
+}
+
+int32_t TpEngine::step(int32_t token, std::vector<float>* logits_out) {
+    Impl& m = *p_;
+    if (m.pos >= m.opt.ctx) throw std::runtime_error("context full");
+    m.tok_host[0] = token;
+    int32_t out_tok = 0;
+    m.run_trunk(1, m.pos, false, false, logits_out, &out_tok);
+    m.hist.push_back(token);
     ++m.pos;
-    return k::argmax_key_index(key);
+    return out_tok;
 }
 
 int32_t TpEngine::prefill(const std::vector<int32_t>& toks, std::vector<float>* logits_out) {
+    Impl& m = *p_;
+    if (toks.empty()) throw std::runtime_error("prefill: empty tokens");
+    if (m.pos + int(toks.size()) > m.opt.ctx) throw std::runtime_error("context full");
+
+    // Fast batched TP2 XMX prefill in chunks of 12 tokens when all dense mats use XMX!
+    const int chunk = m.use_mail ? ((m.use_xmx_moe && m.opt.w8 && m.opt.tp_w8_router) ? 12 : 6) : 1;
     int32_t next = 0;
-    for (size_t i = 0; i < toks.size(); ++i) next = step(toks[i], i + 1 == toks.size() ? logits_out : nullptr);
+    int32_t out_toks[kMaxM];
+    for (size_t off = 0; off < toks.size(); ) {
+        const int M = int(std::min<size_t>(size_t(chunk), toks.size() - off));
+        const bool is_last = (off + size_t(M) == toks.size());
+        for (int i = 0; i < M; ++i) m.tok_host[i] = toks[off + size_t(i)];
+        m.run_trunk(M, m.pos, false, false, is_last ? logits_out : nullptr, out_toks);
+        next = out_toks[M - 1];
+
+        // Fill MTP KV cache for positions [m.pos .. m.pos + M - 1] whose next token is already known
+        if (m.has_mtp) {
+            const int known = is_last ? (M - 1) : M;
+            if (known > 0) {
+                m.dv[1].q->memcpy(m.dv[1].mtpH, m.dv[1].pHm, size_t(known) * D * sizeof(float)).wait();
+                for (int i = 0; i < known; ++i) m.mtp_tok_host[i] = toks[off + size_t(i) + 1];
+                m.run_mtp(known, m.pos, false, false);
+            }
+            if (is_last) {
+                // Keep the final prompt token's post-norm hidden as pending for the first spec_round
+                m.dv[1].q->memcpy(m.dv[1].mtpH, m.dv[1].pHm + size_t(M - 1) * D, D * sizeof(float)).wait();
+                m.pend_p0 = m.pos + M - 1;
+                m.pend_m = 1;
+                m.pend_tok.clear();
+            }
+        }
+        for (int i = 0; i < M; ++i) m.hist.push_back(toks[off + size_t(i)]);
+        m.pos += M;
+        off += size_t(M);
+    }
     return next;
+}
+
+std::vector<int32_t> TpEngine::Impl::spec_round_tree(int32_t tn) {
+    const int T = (opt.tp_tree >= 12) ? 12 : (opt.tp_tree >= 10 ? 10 : (opt.tp_tree >= 8 ? 8 : std::clamp(opt.tp_tree, 5, 7)));
+    const int n = pos;
+    if (n + T > opt.ctx) throw std::runtime_error("context full");
+
+    hist.push_back(tn);
+    const double t0 = now_ms_tp();
+
+    // 1) Try lossless N-gram suffix lookup first (fast linear verify on repeated spans!)
+    auto lk = suffix_lookup(std::min(5, kMaxM - 1));
+    if (!lk.empty()) {
+        for (int i = 0; i < pend_m - 1; ++i) mtp_tok_host[i] = pend_tok[size_t(i)];
+        mtp_tok_host[pend_m - 1] = tn;
+        run_mtp(pend_m, pend_p0, false, false);
+        const double t1 = now_ms_tp();
+        const int Dd = int(lk.size());
+        const int M = Dd + 1;
+        tok_host[0] = tn;
+        for (int j = 0; j < Dd; ++j) tok_host[j + 1] = lk[size_t(j)];
+        int32_t vfy[kMaxM];
+        run_trunk(M, n, true, false, nullptr, vfy);
+        int acc = 0;
+        while (acc < Dd && lk[size_t(acc)] == vfy[acc]) ++acc;
+        std::vector<int32_t> out(lk.begin(), lk.begin() + acc);
+        out.push_back(vfy[acc]);
+        for (int j = 0; j < acc; ++j) hist.push_back(lk[size_t(j)]);
+        if (acc < Dd) {
+            for (int g = 0; g < 2; ++g) {
+                sycl::queue& q = *dv[g].q;
+                for (auto& bp : blk[g]) {
+                    if (!bp->snap_state) continue;
+                    q.memcpy(bp->gdp_state, bp->snap_state + size_t(acc) * GL::kStateFloats, GL::kStateFloats * 4);
+                    q.memcpy(bp->gdp_conv, bp->snap_conv + size_t(acc) * GL::kConvStateFloats, GL::kConvStateFloats * 4);
+                }
+            }
+        }
+        dv[1].q->memcpy(dv[1].mtpH, dv[1].pHm, size_t(acc + 1) * D * sizeof(float));
+        dv[0].q->wait();
+        dv[1].q->wait();
+        pend_p0 = n;
+        pend_m = acc + 1;
+        pend_tok.assign(out.begin(), out.end() - 1);
+        pos = n + acc + 1;
+        const double t2 = now_ms_tp();
+        spec.rounds++;
+        spec.drafted += Dd;
+        spec.accepted += acc;
+        spec.emitted += acc + 1;
+        spec.ms_draft += (t1 - t0);
+        spec.ms_verify += (t2 - t1);
+        return out;
+    }
+
+    // 2) Build Top-2 Speculative Draft Tree (8, 10, or 12 nodes in 3-4 batched MTP calls!)
+    int32_t t_tok[kMaxM], t_par[kMaxM];
+    uint32_t t_mask[kMaxM];
+    t_tok[0] = tn;
+    t_par[0] = -1;
+    t_mask[0] = 1u;
+
+    auto gather_mtp_h = [&](std::initializer_list<int32_t> idxs) {
+        int cnt = 0;
+        for (int32_t v : idxs) mtp_gather_host[cnt++] = v;
+        dv[1].q->memcpy(dv[1].mtp_gather, mtp_gather_host, size_t(cnt) * sizeof(int32_t));
+        k::gather_rows_f32(*dv[1].q, dv[1].mtpH_tree, dv[1].mtp_gather, dv[1].mtpH, D, cnt).wait();
+    };
+
+    // MTP Step 1: pending confirmed positions -> Top-2 children (nodes 1, 2)
+    for (int i = 0; i < pend_m - 1; ++i) mtp_tok_host[i] = pend_tok[size_t(i)];
+    mtp_tok_host[pend_m - 1] = tn;
+    int32_t d1_a = 0, d1_b = 0;
+    run_mtp_ex(pend_m, pend_p0, true, false, /*top2=*/true, /*use_tree=*/false, &d1_a, &d1_b);
+    t_tok[1] = d1_a; t_par[1] = 0; t_mask[1] = t_mask[0] | (1u << 1);
+    t_tok[2] = d1_b; t_par[2] = 0; t_mask[2] = t_mask[0] | (1u << 2);
+
+    const int mtp_base = pend_p0 + pend_m;
+    tree_base_host[1] = mtp_base;
+    int M = 3;
+
+    if (T <= 7) {
+        // Zero-extra-draft-cost spine trees (Tree-5/6/7): ONLY 3 M=1 MTP calls total (~1.45 ms!),
+        // capturing free top-2 backup siblings along the main spine!
+        mtp_tok_host[0] = d1_a;
+        int32_t d2_a = 0, d2_b = 0;
+        run_mtp_ex(1, mtp_base, true, /*use_mtp_h=*/true, /*top2=*/(T >= 6), /*use_tree=*/false, &d2_a, &d2_b);
+        t_tok[M] = d2_a; t_par[M] = 1; t_mask[M] = t_mask[1] | (1u << M);
+        const int n2a = M++;
+        if (T >= 6) {
+            t_tok[M] = d2_b; t_par[M] = 1; t_mask[M] = t_mask[1] | (1u << M);
+            ++M;
+        }
+        mtp_tok_host[0] = d2_a;
+        int32_t d3_a = 0, d3_b = 0;
+        run_mtp_ex(1, mtp_base + 1, true, /*use_mtp_h=*/true, /*top2=*/(T >= 7), /*use_tree=*/false, &d3_a, &d3_b);
+        t_tok[M] = d3_a; t_par[M] = n2a; t_mask[M] = t_mask[n2a] | (1u << M);
+        ++M;
+        if (T >= 7) {
+            t_tok[M] = d3_b; t_par[M] = n2a; t_mask[M] = t_mask[n2a] | (1u << M);
+            ++M;
+        }
+    } else {
+    dv[1].q->memcpy(dv[1].mtpH_tree, dv[1].mtp_h, D * sizeof(float)).wait();
+    // MTP Step 2 (M=2 batched): nodes 1, 2 -> Top-2 each (nodes 3, 4, 5 [, 6])
+    gather_mtp_h({0, 0});
+    mtp_tok_host[0] = d1_a;
+    mtp_tok_host[1] = d1_b;
+    mtp_tree_mask_host[0] = (1u << 0);
+    mtp_tree_mask_host[1] = (1u << 1);
+    int32_t s2_t1[2], s2_t2[2];
+    run_mtp_ex(2, mtp_base, true, false, /*top2=*/true, /*use_tree=*/true, s2_t1, s2_t2);
+    dv[1].q->memcpy(dv[1].mtpH_tree + size_t(1) * D, dv[1].mtp_h, size_t(2) * D * sizeof(float)).wait();
+    t_tok[3] = s2_t1[0]; t_par[3] = 1; t_mask[3] = t_mask[1] | (1u << 3);
+    t_tok[4] = s2_t2[0]; t_par[4] = 1; t_mask[4] = t_mask[1] | (1u << 4);
+    t_tok[5] = s2_t1[1]; t_par[5] = 2; t_mask[5] = t_mask[2] | (1u << 5);
+
+    M = 6;
+    if (T == 8) {
+        // MTP Step 3 (M=2 batched): extend nodes 3 and 5 -> nodes 6, 7 (8-node depth-3 tree!)
+        gather_mtp_h({1, 2});
+        mtp_tok_host[0] = t_tok[3];
+        mtp_tok_host[1] = t_tok[5];
+        mtp_tree_mask_host[0] = (1u << 0) | (1u << 2);
+        mtp_tree_mask_host[1] = (1u << 1) | (1u << 3);
+        int32_t s3_t1[2];
+        run_mtp_ex(2, mtp_base + 2, true, false, /*top2=*/false, /*use_tree=*/true, s3_t1, nullptr);
+        t_tok[6] = s3_t1[0]; t_par[6] = 3; t_mask[6] = t_mask[3] | (1u << 6);
+        t_tok[7] = s3_t1[1]; t_par[7] = 5; t_mask[7] = t_mask[5] | (1u << 7);
+        M = 8;
+    } else {
+        // Node 6 = 2nd child of node 2
+        t_tok[6] = s2_t2[1]; t_par[6] = 2; t_mask[6] = t_mask[2] | (1u << 6);
+        // MTP Step 3 (M=3 batched): extend nodes 3, 4, 5 -> nodes 7, 8, 9 (10-node depth-3 tree!)
+        gather_mtp_h({1, 1, 2});
+        mtp_tok_host[0] = t_tok[3];
+        mtp_tok_host[1] = t_tok[4];
+        mtp_tok_host[2] = t_tok[5];
+        mtp_tree_mask_host[0] = (1u << 0) | (1u << 2);
+        mtp_tree_mask_host[1] = (1u << 0) | (1u << 3);
+        mtp_tree_mask_host[2] = (1u << 1) | (1u << 4);
+        int32_t s3_t1[3];
+        run_mtp_ex(3, mtp_base + 2, true, false, /*top2=*/false, /*use_tree=*/true, s3_t1, nullptr);
+        t_tok[7] = s3_t1[0]; t_par[7] = 3; t_mask[7] = t_mask[3] | (1u << 7);
+        t_tok[8] = s3_t1[1]; t_par[8] = 4; t_mask[8] = t_mask[4] | (1u << 8);
+        t_tok[9] = s3_t1[2]; t_par[9] = 5; t_mask[9] = t_mask[5] | (1u << 9);
+        M = 10;
+        if (T >= 12) {
+            dv[1].q->memcpy(dv[1].mtpH_tree + size_t(3) * D, dv[1].mtp_h, size_t(3) * D * sizeof(float)).wait();
+            // MTP Step 4 (M=2 batched): extend nodes 7, 8 -> nodes 10, 11 (12-node depth-4 tree!)
+            gather_mtp_h({3, 4});
+            mtp_tok_host[0] = t_tok[7];
+            mtp_tok_host[1] = t_tok[8];
+            mtp_tree_mask_host[0] = (1u << 0) | (1u << 2) | (1u << 5);
+            mtp_tree_mask_host[1] = (1u << 0) | (1u << 3) | (1u << 6);
+            int32_t s4_t1[2];
+            run_mtp_ex(2, mtp_base + 5, true, false, /*top2=*/false, /*use_tree=*/true, s4_t1, nullptr);
+            t_tok[10] = s4_t1[0]; t_par[10] = 7; t_mask[10] = t_mask[7] | (1u << 10);
+            t_tok[11] = s4_t1[1]; t_par[11] = 8; t_mask[11] = t_mask[8] | (1u << 11);
+            M = 12;
+        }
+    }
+    }
+    const double t1 = now_ms_tp();
+
+    // 3) Verify ALL M tree nodes in ONE graph-captured TP2 XMX forward pass!
+    for (int i = 0; i < M; ++i) {
+        tok_host[i] = t_tok[i];
+        tree_parent_host[i] = t_par[i];
+        tree_mask_host[i] = t_mask[i];
+    }
+    tree_base_host[0] = n;
+    int32_t vfy[kMaxM];
+    run_trunk(M, n, /*save_snap=*/true, /*use_tree=*/true, nullptr, vfy);
+
+    // 4) 100% lossless greedy tree walk
+    int cur = 0;
+    std::vector<int32_t> path{0};
+    std::vector<int32_t> out;
+    while (true) {
+        const int32_t want = vfy[cur];
+        int next_node = -1;
+        for (int c = cur + 1; c < M; ++c) {
+            if (t_par[c] == cur && t_tok[c] == want) {
+                next_node = c;
+                break;
+            }
+        }
+        out.push_back(want);
+        if (next_node < 0) break;
+        path.push_back(next_node);
+        cur = next_node;
+    }
+    const int acc = int(path.size()) - 1;
+    for (int k = 0; k < acc; ++k) hist.push_back(out[size_t(k)]);
+
+    // 5) Restore exact GDP state of winning leaf `cur`, compact accepted KV rows, gather MTP carry
+    bool need_compact = false;
+    for (int k = 0; k <= acc; ++k) {
+        path_host[k] = path[size_t(k)];
+        if (k > 0 && path[size_t(k)] != k) need_compact = true;
+    }
+    for (int g = 0; g < 2; ++g) {
+        sycl::queue& q = *dv[g].q;
+        if (cur != M - 1) {
+            for (auto& bp : blk[g]) {
+                if (!bp->snap_state) continue;
+                q.memcpy(bp->gdp_state, bp->snap_state + size_t(cur) * GL::kStateFloats, GL::kStateFloats * 4);
+                q.memcpy(bp->gdp_conv, bp->snap_conv + size_t(cur) * GL::kConvStateFloats, GL::kConvStateFloats * 4);
+            }
+        }
+        if (need_compact) {
+            q.memcpy(dv[g].path_dev, path_host, size_t(acc + 1) * sizeof(int32_t));
+            for (auto& bp : blk[g]) {
+                if (bp->kv_layer < 0) continue;
+                k::kv_compact_rows(q, dv[g].kv.view(dv[g].kvseq.table(), bp->kv_layer), n, dv[g].path_dev, acc);
+            }
+        }
+    }
+    if (!need_compact) {
+        dv[1].q->memcpy(dv[1].mtpH, dv[1].pHm, size_t(acc + 1) * D * sizeof(float));
+    } else {
+        k::gather_rows_f32(*dv[1].q, dv[1].pHm, dv[1].path_dev, dv[1].mtpH, D, acc + 1);
+    }
+    dv[0].q->wait();
+    dv[1].q->wait();
+
+    pend_p0 = n;
+    pend_m = acc + 1;
+    pend_tok.assign(out.begin(), out.end() - 1);
+    pos = n + acc + 1;
+
+    const double t2 = now_ms_tp();
+    spec.rounds++;
+    spec.drafted += (T >= 12 ? 4 : 3);  // max tree depth
+    spec.accepted += acc;
+    spec.emitted += acc + 1;
+    spec.ms_draft += (t1 - t0);
+    spec.ms_verify += (t2 - t1);
+    if (acc >= 0 && acc < 5) spec.depth_hist[acc]++;
+    return out;
+}
+
+std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
+    Impl& m = *p_;
+    if (!m.has_mtp) throw std::runtime_error("tp spec_round: MTP disabled");
+    if (m.opt.tp_tree >= 5) return m.spec_round_tree(tn);
+    const int maxD = std::clamp(m.opt.mtp, 1, 5);
+    const int n = m.pos;
+    if (n + maxD + 1 > m.opt.ctx) throw std::runtime_error("context full");
+
+    // Append tn temporarily for suffix lookup
+    m.hist.push_back(tn);
+
+    const double t0 = now_ms_tp();
+    std::vector<int32_t> drafts;
+
+    // 1) Try 100% lossless N-gram suffix copy lookup first!
+    auto lk = m.suffix_lookup(maxD);
+    if (!lk.empty()) {
+        // Still keep MTP's KV cache synchronized for pending confirmed positions (no lm_head!)
+        for (int i = 0; i < m.pend_m - 1; ++i) m.mtp_tok_host[i] = m.pend_tok[size_t(i)];
+        m.mtp_tok_host[m.pend_m - 1] = tn;
+        m.run_mtp(m.pend_m, m.pend_p0, false, false);
+        drafts = std::move(lk);
+    } else {
+        const int Dd = m.choose_depth();
+        // Run MTP over pending positions -> predicts drafts[0]
+        for (int i = 0; i < m.pend_m - 1; ++i) m.mtp_tok_host[i] = m.pend_tok[size_t(i)];
+        m.mtp_tok_host[m.pend_m - 1] = tn;
+        const int32_t d0 = m.run_mtp(m.pend_m, m.pend_p0, true, false);
+        drafts.push_back(d0);
+        // Chained MTP draft steps 1..Dd-1
+        for (int j = 1; j < Dd; ++j) {
+            const int p = m.pend_p0 + m.pend_m - 1 + j;
+            m.mtp_tok_host[0] = drafts.back();
+            drafts.push_back(m.run_mtp(1, p, true, true));
+        }
+    }
+    const double t1 = now_ms_tp();
+
+    // 2) Verify [tn, drafts[0..Dd-1]] in ONE graph-captured TP2 forward pass!
+    const int Dd = int(drafts.size());
+    const int M = Dd + 1;
+    m.tok_host[0] = tn;
+    for (int j = 0; j < Dd; ++j) m.tok_host[j + 1] = drafts[size_t(j)];
+    int32_t vfy[kMaxM];
+    m.run_trunk(M, n, /*save_snap=*/true, /*use_tree=*/false, nullptr, vfy);
+
+    // 3) Lossless verification & GDP rollback
+    int acc = 0;
+    while (acc < Dd && drafts[size_t(acc)] == vfy[acc]) ++acc;
+
+    std::vector<int32_t> out(drafts.begin(), drafts.begin() + acc);
+    out.push_back(vfy[acc]);
+    for (int j = 0; j < acc; ++j) m.hist.push_back(drafts[size_t(j)]);
+
+    if (acc < Dd) {
+        for (int g = 0; g < 2; ++g) {
+            sycl::queue& q = *m.dv[g].q;
+            for (auto& bp : m.blk[g]) {
+                if (!bp->snap_state) continue;
+                q.memcpy(bp->gdp_state, bp->snap_state + size_t(acc) * GL::kStateFloats, GL::kStateFloats * 4);
+                q.memcpy(bp->gdp_conv, bp->snap_conv + size_t(acc) * GL::kConvStateFloats, GL::kConvStateFloats * 4);
+            }
+        }
+    }
+    // Copy accepted verified trunk hidden rows [0..acc] into GPU1's mtpH for next round
+    m.dv[1].q->memcpy(m.dv[1].mtpH, m.dv[1].pHm, size_t(acc + 1) * D * sizeof(float));
+    m.dv[0].q->wait();
+    m.dv[1].q->wait();
+
+    m.pend_p0 = n;
+    m.pend_m = acc + 1;
+    m.pend_tok.assign(out.begin(), out.end() - 1);
+    m.pos = n + acc + 1;
+
+    const double t2 = now_ms_tp();
+    constexpr double kEma = 0.1;
+    for (int j = 0; j < std::min(acc + 1, Dd); ++j)
+        m.spec_p[j] += kEma * ((j < acc ? 1.0 : 0.0) - m.spec_p[j]);
+    m.spec.rounds++;
+    m.spec.drafted += Dd;
+    m.spec.accepted += acc;
+    m.spec.emitted += acc + 1;
+    m.spec.ms_draft += (t1 - t0);
+    m.spec.ms_verify += (t2 - t1);
+    double& cd = m.spec_cost[Dd - 1];
+    cd = cd > 0.0 ? cd + 0.2 * ((t2 - t0) - cd) : (t2 - t0);
+    if (Dd >= 1 && Dd <= 5) m.spec.depth_hist[Dd - 1]++;
+    return out;
 }
 
 void TpEngine::print_profile() const {
@@ -682,7 +1675,7 @@ void TpEngine::print_profile() const {
     if (!m.prof_steps) return;
     double tot = 0;
     for (auto& [c, s] : m.prof) tot += s.first;
-    std::fprintf(stderr, "[tp profile] %d tokens, device time per token summed over both GPUs (spin time in allreduce):\n", m.prof_steps);
+    std::fprintf(stderr, "[tp profile] %d steps, device time per step summed over both GPUs:\n", m.prof_steps);
     for (auto& [c, s] : m.prof)
         std::fprintf(stderr, "  %-16s %8.1f us  (%5.1f launches)\n", c.c_str(), s.first / m.prof_steps, double(s.second) / m.prof_steps);
     std::fprintf(stderr, "  %-16s %8.1f us\n", "total", tot / m.prof_steps);
