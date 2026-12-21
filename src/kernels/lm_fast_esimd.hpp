@@ -169,4 +169,54 @@ inline sycl::event argmax_rescore(sycl::queue& q, const float* logits, int n, in
     });
 }
 
+// Draft argmax over x[0..n) (n = 64 * 512 = 32768 per card) with what the host needs for its softmax probability:
+// host_key: the usual key; host_sum: sum_i exp(x_i - max x).
+inline sycl::event argmax_sum(sycl::queue& q, const float* x, int n, int offset, uint64_t* host_key, float* host_sum) {
+    namespace esimd = sycl::ext::intel::esimd;
+    constexpr int WG = 64, B = 128;
+    const int nb = n / (WG * B);
+    return q.parallel_for(sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<WG * 12>();
+        const int lid = int(it.get_local_id(0));
+        const float* L = x + size_t(lid) * nb * B;
+        constexpr auto AL = esimd::properties{esimd::alignment<16>};
+        float best = -1e30f;
+        int at = 0;
+        for (int i = 0; i < nb; ++i) {
+            esimd::simd<float, B> v = esimd::block_load<float, B>(L + i * B, AL);
+            const float m = esimd::hmax<float>(v);
+            if (m > best) {
+                best = m;
+                esimd::simd<uint32_t, 4> bits;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) bits[k] = esimd::pack_mask(esimd::simd_mask<32>(v.select<32, 1>(k * 32) == m));
+                int k = 0;
+                while (k < 3 && uint32_t(bits[k]) == 0) ++k;
+                at = i * B + k * 32 + int(esimd::fbl(uint32_t(bits[k])));
+            }
+        }
+        const int row = lid * nb * B + at;
+        uint32_t u = sycl::bit_cast<uint32_t>(best);
+        u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+        esimd::slm_scalar_store<uint64_t>(uint32_t(lid * 8), (uint64_t(u) << 32) | uint32_t(0x7FFFFFFF - (row + offset)));
+        esimd::barrier();
+        esimd::simd<uint32_t, 128> k2 = esimd::slm_block_load<uint32_t, 128>(0);
+        const uint32_t mu = esimd::hmax<uint32_t>(esimd::simd<uint32_t, 64>(k2.select<64, 2>(1)));
+        const float mx = sycl::bit_cast<float>((mu & 0x80000000u) ? (mu & 0x7FFFFFFFu) : ~mu);
+        float sum = 0.f;
+        for (int i = 0; i < nb; ++i) {
+            esimd::simd<float, B> v = esimd::block_load<float, B>(L + i * B, AL);
+            sum += esimd::reduce<float>(esimd::simd<float, B>(esimd::exp(esimd::simd<float, B>(v - mx))), std::plus<>());
+        }
+        esimd::slm_scalar_store<float>(uint32_t(WG * 8 + lid * 4), sum);
+        esimd::barrier();
+        if (lid == 0) {
+            esimd::simd<uint32_t, 64> hi = k2.select<64, 2>(1), lo = k2.select<64, 2>(0);
+            lo.merge(0u, hi != mu);
+            *host_key = (uint64_t(mu) << 32) | esimd::hmax<uint32_t>(lo);
+            *host_sum = esimd::reduce<float>(esimd::slm_block_load<float, 64>(WG * 8), std::plus<>());
+        }
+    });
+}
+
 }  // namespace nemo::kernels

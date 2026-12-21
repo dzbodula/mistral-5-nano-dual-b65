@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     int score_m = 4;
     nemo::EngineOptions opt;
     opt.tp = true;
-    opt.mtp = 3;
+    opt.mtp = std::getenv("M5_OLD") ? 3 : 5;  // the most drafts per round; the fast path stops earlier when the drafter is unsure
     opt.lookup = 0;
     opt.tp_w8_router = true;
     for (int i = 1; i < argc; ++i) {
@@ -172,6 +172,7 @@ int main(int argc, char** argv) {
             }
             std::printf("POOLED tokens %ld seconds %.3f decode_tps %.2f tok/round %.3f draft_ms %.3f verify_ms %.3f\n", T, S, T / S,
                         R ? double(EM) / R : 1.0, R ? DR / R : 0.0, R ? VF / R : 0.0);
+            eng.depth_report();
         }
         if (opt.profile) eng.print_profile();
     } catch (const std::exception& e) {

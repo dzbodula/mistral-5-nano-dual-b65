@@ -33,6 +33,7 @@ public:
     // Teacher-forced scoring: runs toks (M <= 12) through the multi-row path, returns [M][vocab] logits.
     void forward_rows(const std::vector<int32_t>& toks, std::vector<float>& all);
     void screen_report() const;  // two-pass output head against the full W8 head, over the forward_rows calls so far
+    void depth_report() const;   // time per draft step and per verify size
     const SpecStats& spec_stats() const;
     void reset();
     int pos() const;

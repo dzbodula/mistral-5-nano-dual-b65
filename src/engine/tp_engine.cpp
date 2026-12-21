@@ -315,8 +315,15 @@ struct TpEngine::Impl {
     std::vector<int32_t> pend_tok;
     std::vector<int32_t> hist;  // token history for lossless N-gram suffix copy lookup
     SpecStats spec{};
-    double spec_p[5] = {0.75, 0.65, 0.55, 0.45, 0.35};
-    double spec_cost[5] = {0, 0, 0, 0, 0};
+    double spec_p[8] = {0.75, 0.65, 0.55, 0.45, 0.35, 0.3, 0.25, 0.2};
+    double spec_cost[8] = {};
+    float* mtp_sum_host = nullptr;  // [2] sum of exp(logit - max) per card
+    float draft_p = 0.f;            // softmax probability of the last draft
+    // Depth from the drafter's confidence: go on while the product of the probabilities so far is >= keep, verify only the drafts whose product is >= send.
+    float conf_keep = 0.5f, conf_send = 0.35f;
+    double t_verify[17] = {}, t_draft = 0;
+    long n_verify[17] = {}, n_draft = 0;
+    std::FILE* conf_log = nullptr;
 
     using ExecGraph = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
     // Key: (M, ngrid, save_snap)
@@ -689,6 +696,10 @@ void TpEngine::Impl::load() {
     mtp_tree_mask_host = dv[0].host<uint32_t>(16);
     key_host = dv[0].host<uint64_t>(64);
     mtp_key_host = dv[0].host<uint64_t>(32);
+    mtp_sum_host = dv[0].host<float>(16);
+    if (const char* e = std::getenv("M5_KEEP")) conf_keep = float(std::atof(e));
+    if (const char* e = std::getenv("M5_SEND")) conf_send = float(std::atof(e));
+    if (const char* e = std::getenv("M5_CONF_LOG")) conf_log = std::fopen(e, "w");
     std::memset(err_host, 0, 64);
     if (opt.profile) {
         un_host = dv[0].host<int32_t>(128);
@@ -863,7 +874,7 @@ TpEngine::TpEngine(const std::vector<sycl::queue*>& queues, const std::string& m
     m.cat = build_catalog(m.cfg, m.ck);
     if (m.cfg.vocab % 2) throw std::runtime_error("tp: odd vocab");
     m.has_mtp = opt.mtp > 0 && !m.cat.mtp_experts.empty();
-    if (opt.mtp > 5) throw std::runtime_error("--tp --mtp depth is 1..5");
+    if (opt.mtp > 7) throw std::runtime_error("--tp --mtp depth is 1..7");
     m.use_mail = (opt.tp_wire != "legacy");
     m.use_bf16_wire = (opt.tp_wire != "fp32");
     m.use_xmx_mt = (std::getenv("NEMO_TP_NO_XMX") == nullptr);
@@ -1308,6 +1319,8 @@ void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool us
     }
     if (top2) {
         P("mtp lm head", k::top2_key_rows(q, log_ptr, vhalf, vhalf, g * vhalf, n_out, d.argmax_part, mtp_key_host + g * 16));
+    } else if (n_out == 1 && m5_fast() && vhalf % 8192 == 0) {
+        P("mtp lm head", k::argmax_sum(q, log_ptr, vhalf, g * vhalf, mtp_key_host + g * 16, mtp_sum_host + g));
     } else if (n_out == 1) {
         P("mtp lm head", k::argmax_key(q, log_ptr, vhalf, g * vhalf, d.argmax_part, mtp_key_host + g * 16));
     } else {
@@ -1443,6 +1456,11 @@ void TpEngine::Impl::run_mtp_ex(int M, int p0, bool do_logits, bool use_mtp_h, b
         for (int r = 0; r < n_out; ++r) {
             const uint64_t key = std::max(mtp_key_host[r], mtp_key_host[16 + r]);
             top1_out[r] = k::argmax_key_index(key);
+            if (m5_fast()) {
+                auto val = [](uint64_t ky) { const uint32_t u = uint32_t(ky >> 32); return sycl::bit_cast<float>((u & 0x80000000u) ? (u & 0x7FFFFFFFu) : ~u); };
+                const float m0 = val(mtp_key_host[0]), m1 = val(mtp_key_host[16]), mx = std::max(m0, m1);
+                draft_p = 1.f / (mtp_sum_host[0] * std::exp(m0 - mx) + mtp_sum_host[1] * std::exp(m1 - mx));
+            }
         }
     }
 }
@@ -1539,6 +1557,15 @@ void TpEngine::Impl::screen_check(int M) {
         key_host[32 + i] = full[1][i];
     }
     sycl::free(nc, *dv[0].q);
+}
+
+void TpEngine::depth_report() const {
+    const Impl& m = *p_;
+    if (!m.n_draft) return;
+    std::printf("DEPTH draft step %.3f ms; verify", m.t_draft / double(m.n_draft));
+    for (int M = 1; M <= 16; ++M)
+        if (m.n_verify[M]) std::printf("  M=%d %.3f ms x%ld", M, m.t_verify[M] / double(m.n_verify[M]), m.n_verify[M]);
+    std::printf("\n");
 }
 
 void TpEngine::screen_report() const {
@@ -1850,7 +1877,7 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
     Impl& m = *p_;
     if (!m.has_mtp) throw std::runtime_error("tp spec_round: MTP disabled");
     if (m.opt.tp_tree >= 5) return m.spec_round_tree(tn);
-    const int maxD = std::clamp(m.opt.mtp, 1, 5);
+    const int maxD = std::clamp(m.opt.mtp, 1, 7);
     const int n = m.pos;
     if (n + maxD + 1 > m.opt.ctx) throw std::runtime_error("context full");
 
@@ -1859,6 +1886,7 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
 
     const double t0 = now_ms_tp();
     std::vector<int32_t> drafts;
+    std::vector<float> ps;
 
     // 1) Try 100% lossless N-gram suffix copy lookup first!
     auto lk = m.suffix_lookup(maxD);
@@ -1869,17 +1897,28 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
         m.run_mtp(m.pend_m, m.pend_p0, false, false);
         drafts = std::move(lk);
     } else {
-        const int Dd = m.choose_depth();
+        const int Dd = m5_fast() ? maxD : m.choose_depth();
         // Run MTP over pending positions -> predicts drafts[0]
         for (int i = 0; i < m.pend_m - 1; ++i) m.mtp_tok_host[i] = m.pend_tok[size_t(i)];
         m.mtp_tok_host[m.pend_m - 1] = tn;
         const int32_t d0 = m.run_mtp(m.pend_m, m.pend_p0, true, false);
         drafts.push_back(d0);
+        ps.push_back(m.draft_p);
+        float cum = m.draft_p;
         // Chained MTP draft steps 1..Dd-1
         for (int j = 1; j < Dd; ++j) {
+            if (cum < m.conf_keep) break;
             const int p = m.pend_p0 + m.pend_m - 1 + j;
             m.mtp_tok_host[0] = drafts.back();
             drafts.push_back(m.run_mtp(1, p, true, true));
+            ps.push_back(m.draft_p);
+            cum *= m.draft_p;
+        }
+        m.n_draft += long(drafts.size());
+        while (drafts.size() > 1 && cum < m.conf_send) {
+            drafts.pop_back();
+            cum /= ps.back();
+            ps.pop_back();
         }
     }
     const double t1 = now_ms_tp();
@@ -1924,6 +1963,15 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
     m.pos = n + acc + 1;
 
     const double t2 = now_ms_tp();
+    m.t_draft += t1 - t0;
+    m.t_verify[M] += t2 - t1;
+    ++m.n_verify[M];
+    if (m.conf_log) {
+        std::fprintf(m.conf_log, "%d %d %.3f %.3f", Dd, acc, t1 - t0, t2 - t1);
+        for (float p : ps) std::fprintf(m.conf_log, " %.4f", p);
+        std::fprintf(m.conf_log, "\n");
+        std::fflush(m.conf_log);
+    }
     constexpr double kEma = 0.1;
     for (int j = 0; j < std::min(acc + 1, Dd); ++j)
         m.spec_p[j] += kEma * ((j < acc ? 1.0 : 0.0) - m.spec_p[j]);
