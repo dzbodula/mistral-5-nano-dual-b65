@@ -33,16 +33,9 @@ sycl::event gemv_mt_impl(sycl::queue& q, const void* W, const uint16_t* d, const
                 for (int m = 0; m < MT; ++m) acc[r][m] = 0.f;
             for (int c = t; c < chunks; c += T) {
                 esimd::simd<float, KC> xv[MT];
-                esimd::simd<sycl::half, KC / 2> xhe[MT], xho[MT];
 #pragma unroll
                 for (int m = 0; m < MT; ++m)
-                    if (m < M) {
-                        xv[m] = esimd::block_load<float, KC>(x + size_t(m) * ldx + c * KC, esimd::properties{esimd::alignment<16>});
-                        if constexpr (FMT == 2) {
-                            xhe[m] = xv[m].template select<KC / 2, 2>(0);
-                            xho[m] = xv[m].template select<KC / 2, 2>(1);
-                        }
-                    }
+                    if (m < M) xv[m] = esimd::block_load<float, KC>(x + size_t(m) * ldx + c * KC, esimd::properties{esimd::alignment<16>});
 #pragma unroll
                 for (int r = 0; r < ROWS; ++r) {
                     const int row = (r0 + r < N) ? r0 + r : N - 1;
@@ -64,15 +57,13 @@ sycl::event gemv_mt_impl(sycl::queue& q, const void* W, const uint16_t* d, const
                             reinterpret_cast<const sycl::half*>(d) + size_t(row) * KB + size_t(c) * NB, esimd::properties{esimd::alignment<4>});
                         const esimd::simd<float, NB> sf = sh;
                         const esimd::simd<float, H> sc = sf.template replicate_vs_w_hs<NB, 1, 16, 0>(0);
-                        const esimd::simd<int8_t, H> qlo = esimd::simd<int8_t, H>(pk & uint8_t(0x0F)) - int8_t(8);
-                        const esimd::simd<int8_t, H> qhi = esimd::simd<int8_t, H>(pk >> 4) - int8_t(8);
-                        const esimd::simd<sycl::half, H> wlo = qlo;
-                        const esimd::simd<sycl::half, H> whi = qhi;
+                        const esimd::simd<int16_t, H> b = pk;
+                        const esimd::simd<float, H> wlo = esimd::simd<float, H>((b & 0xF) - 8) * sc;
+                        const esimd::simd<float, H> whi = esimd::simd<float, H>((b >> 4) - 8) * sc;
 #pragma unroll
                         for (int m = 0; m < MT; ++m)
-                            if (m < M) {
-                                acc[r][m] += esimd::simd<float, H>(wlo * xhe[m] + whi * xho[m]) * sc;
-                            }
+                            if (m < M)
+                                acc[r][m] += wlo * xv[m].template select<H, 2>(0) + whi * xv[m].template select<H, 2>(1);
                     } else {
                         const esimd::simd<uint16_t, KC> w16 = esimd::block_load<uint16_t, KC>(
                             static_cast<const uint16_t*>(W) + size_t(row) * K + size_t(c) * KC, esimd::properties{esimd::alignment<16>});

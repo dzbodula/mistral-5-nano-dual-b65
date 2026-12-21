@@ -104,6 +104,7 @@ struct TDev {
     uint32_t* uMask = nullptr;
     int32_t* uN = nullptr;
     sycl::half *zPk = nullptr, *hPk = nullptr;  // packed-expert activations (expert_packed_esimd.hpp)
+    float* samp_delta = nullptr;
     int32_t* gdp_apply = nullptr;               // tokens of the previous step to replay into the GDP state
     int32_t* uN10 = nullptr;                    // constant: experts per token
     uint32_t* mask1 = nullptr;                  // constant: every expert used by row 0
@@ -280,6 +281,10 @@ struct TpEngine::Impl {
     Mat lm[2];       // full target LM head [vocab/2, D]
     Mat lm_screen[2];  // W4 copy of the head: picks the rows the W8 head then decides (lm_fast_esimd.hpp)
     float screen_delta = 0.f;
+    // Sampling: the two-pass head hands every row's candidates to the host (cand_*[g]), within *samp_delta of the maximum.
+    uint64_t* cand_host[2]{};
+    int32_t* cand_n[2]{};
+    float* samp_delta = nullptr;
     long scr_n = 0, scr_diff = 0, scr_cand = 0, scr_hist[8] = {};
     double scr_margin = 0;
     void screen_check(int M);
@@ -317,6 +322,8 @@ struct TpEngine::Impl {
     SpecStats spec{};
     double spec_p[8] = {0.75, 0.65, 0.55, 0.45, 0.35, 0.3, 0.25, 0.2};
     double spec_cost[8] = {};
+    std::vector<int32_t> last_round;
+    const TpPick* pick = nullptr;  // set during a sampled round
     float* mtp_sum_host = nullptr;  // [2] sum of exp(logit - max) per card
     float draft_p = 0.f;            // softmax probability of the last draft
     // Depth from the drafter's confidence: go on while the product of the probabilities so far is >= keep, verify only the drafts whose product is >= send.
@@ -634,6 +641,7 @@ void TpEngine::Impl::load() {
         d.hPk = d.dev<sycl::half>(size_t(k::kTreeMaxU) * 128 * 16 * 16);
         d.uN10 = d.dev<int32_t>(16);
         d.gdp_apply = d.dev<int32_t>(16);
+        d.samp_delta = d.dev<float>(16);
         d.mask1 = d.dev<uint32_t>(k::kTreeMaxU);
         d.q->fill(d.uN10, int32_t(cfg.experts_per_tok), 16);
         d.q->fill(d.mask1, 1u, k::kTreeMaxU).wait();
@@ -697,6 +705,11 @@ void TpEngine::Impl::load() {
     key_host = dv[0].host<uint64_t>(64);
     mtp_key_host = dv[0].host<uint64_t>(32);
     mtp_sum_host = dv[0].host<float>(16);
+    samp_delta = dv[0].host<float>(16);
+    for (int g = 0; g < 2; ++g) {
+        cand_host[g] = dv[0].host<uint64_t>(size_t(kMaxM) * k::kMaxCand);
+        cand_n[g] = dv[0].host<int32_t>(kMaxM);
+    }
     if (const char* e = std::getenv("M5_KEEP")) conf_keep = float(std::atof(e));
     if (const char* e = std::getenv("M5_SEND")) conf_send = float(std::atof(e));
     if (const char* e = std::getenv("M5_CONF_LOG")) conf_log = std::fopen(e, "w");
@@ -964,6 +977,7 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
 
     q.memcpy(d.mqs->n, n_host, sizeof(int32_t));
     if (m5_fast()) q.memcpy(d.gdp_apply, apply_host, sizeof(int32_t));
+    if (pick) q.memcpy(d.samp_delta, samp_delta, sizeof(float));
     if (use_tree) {
         q.memcpy(d.tree_parent, tree_parent_host, size_t(M) * sizeof(int32_t));
         q.memcpy(d.tree_mask, tree_mask_host, size_t(M) * sizeof(uint32_t));
@@ -1150,7 +1164,8 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
     if (!full_head) {
         if (!fz) P("act q8", k::quantize_act_q8(q, d.x, D, M, D, d.aq));
         P("lm head", lm_screen[g].head4(q, d.aq, d.logits, vh));
-        P("lm head", k::argmax_rescore(q, d.logits, vh, vh, lm[g].qs, lm[g].d, d.aq, screen_delta, g * vh, key_host + g * 32));
+        P("lm head", k::argmax_rescore(q, d.logits, vh, vh, lm[g].qs, lm[g].d, d.aq, screen_delta, g * vh, key_host + g * 32, pick ? cand_n[g] : nullptr,
+                                       pick ? d.samp_delta : nullptr, pick ? cand_host[g] : nullptr));
     } else if (M == 1) {
         P("lm head", lm[g].gemv(q, d.x, d.logits));
         P("lm head", k::argmax_key(q, d.logits, vh, g * vh, d.argmax_part, key_host + g * 32));
@@ -1344,7 +1359,7 @@ void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tre
     std::vector<std::pair<const char*, sycl::event>> evs;
     sycl::event done[2];
     if (use_graph) {
-        const auto gkey = std::make_tuple(M, ngrid, (int(full_head) << 2) | (int(save_snap) << 1) | int(use_tree));
+        const auto gkey = std::make_tuple(M, ngrid, (int(pick != nullptr) << 3) | (int(full_head) << 2) | (int(save_snap) << 1) | int(use_tree));
         auto it = graphs.find(gkey);
         if (it == graphs.end()) {
             std::vector<ExecGraph> arr;
@@ -1873,6 +1888,26 @@ std::vector<int32_t> TpEngine::Impl::spec_round_tree(int32_t tn) {
     return out;
 }
 
+std::vector<int32_t> TpEngine::spec_round_sampled(int32_t tn, const TpPick& pick) {
+    Impl& m = *p_;
+    if (!can_sample_spec()) throw std::runtime_error("tp: sampled drafting needs the two-pass output head");
+    // rows below max + T log(pfloor) are never picked; the W4 screen may misplace a row by up to screen_delta
+    *m.samp_delta = m.screen_delta - pick.temperature * std::log(std::max(pick.pfloor, 1e-4f));
+    m.pick = &pick;
+    try {
+        auto r = spec_round(tn);
+        m.pick = nullptr;
+        return r;
+    } catch (...) {
+        m.pick = nullptr;
+        throw;
+    }
+}
+
+const std::vector<int32_t>& TpEngine::last_round() const { return p_->last_round; }
+
+bool TpEngine::can_sample_spec() const { return p_->has_mtp && p_->lm_screen[0].s4 && p_->opt.tp_tree < 5; }
+
 std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
     Impl& m = *p_;
     if (!m.has_mtp) throw std::runtime_error("tp spec_round: MTP disabled");
@@ -1929,11 +1964,24 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
     m.tok_host[0] = tn;
     for (int j = 0; j < Dd; ++j) m.tok_host[j + 1] = drafts[size_t(j)];
     int32_t vfy[kMaxM];
+    m.last_round.assign(m.tok_host, m.tok_host + M);
     m.run_trunk(M, n, /*save_snap=*/true, /*use_tree=*/false, nullptr, vfy);
 
     // 3) Lossless verification & GDP rollback
+    // Sampled: each row's token is drawn from the target distribution given the drafts before it, and a draft stays only if it is that token,
+    // so the output has exactly the distribution of one-token-at-a-time sampling.
+    auto target = [&](int r) -> int32_t {
+        if (!m.pick) return vfy[r];
+        std::vector<std::pair<int32_t, float>> c;
+        for (int g = 0; g < 2; ++g) {
+            const uint64_t* p = m.cand_host[g] + size_t(r) * k::kMaxCand;
+            for (int i = 0; i < std::min(m.cand_n[g][r], k::kMaxCand); ++i) c.push_back({int32_t(uint32_t(p[i])), sycl::bit_cast<float>(uint32_t(p[i] >> 32))});
+        }
+        return vfy[r] = m.pick->pick(c, vfy[r]);
+    };
     int acc = 0;
-    while (acc < Dd && drafts[size_t(acc)] == vfy[acc]) ++acc;
+    while (acc < Dd && drafts[size_t(acc)] == target(acc)) ++acc;
+    if (acc == Dd) target(acc);
 
     std::vector<int32_t> out(drafts.begin(), drafts.begin() + acc);
     out.push_back(vfy[acc]);

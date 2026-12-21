@@ -22,11 +22,11 @@ Scheduler::Scheduler(Engine& eng, SchedOptions o) : eng_(eng), o_(o) {
     slots_.assign(size_t(eng_.options().sessions), nullptr);
     res_.assign(slots_.size(), Resident{});
     snap_len_.assign(slots_.size(), 0);
-    if (slots_.size() < 2) throw std::runtime_error("scheduler needs an engine with --sessions >= 2");
+    if (!eng_.is_tp() && slots_.size() < 2) throw std::runtime_error("scheduler needs an engine with --sessions >= 2");
     if (o_.chunk_busy <= 0) o_.chunk_busy = eng_.expert_cache_coverage() < 1.0 ? eng_.options().prefill_chunk : 512;
     o_.chunk_idle = std::min(o_.chunk_idle, eng_.options().prefill_chunk);
     if (eng_.gpus() < 2) o_.pipeline = false;  // nothing to overlap on one GPU
-    pc_ = std::make_unique<PrefixCache>(eng_, o_.prefix_cache ? o_.prefix_gb : 0.0);
+    pc_ = std::make_unique<PrefixCache>(eng_, (!eng_.is_tp() && o_.prefix_cache) ? o_.prefix_gb : 0.0);
     use_mtp_ = o_.mtp && eng_.mtp_enabled() && eng_.expert_cache_coverage() >= o_.mtp_min_coverage;
     if (eng_.mtp_enabled())
         std::fprintf(stderr, "[sched] MTP speculative decoding for a session alone: %s (expert-cache coverage %.1f%%, needs %.0f%%)\n",
@@ -459,6 +459,7 @@ bool Scheduler::prefill_images(Req& r) {
 }
 
 bool Scheduler::step() {
+    if (eng_.is_tp()) return step_tp();
     pull_new();
     admit();
     for (Req* r : slots_)
@@ -1132,6 +1133,115 @@ void Scheduler::finish(Req& r, const std::string& why) {
     st_.tree_nodes = ps.nodes;
     st_.tree_ckpts = ps.ckpts;
     st_.tree_max_ckpts = ps.max_ckpts;
+}
+
+
+bool Scheduler::step_tp() {
+    pull_new();
+    if (waiting_.empty()) return false;
+    Req* rp = waiting_.front();
+    waiting_.erase(waiting_.begin());
+    Req& r = *rp;
+    auto is_cancelled = [&]() {
+        pull_new();
+        return r.cancelled;
+    };
+    auto finish_tp = [&](const std::string& why) {
+        const double t = now_ms();
+        GenResult res;
+        res.finish = why;
+        res.prompt_tokens = int(r.g.prompt.size());
+        res.completion_tokens = r.generated;
+        res.cached_tokens = 0;
+        res.ttft_ms = r.t_first > 0 ? (r.t_first - r.t_submit) : (t - r.t_submit);
+        res.decode_ms = (r.t_first > 0 && r.t_last > r.t_first) ? (r.t_last - r.t_first) : 0.0;
+        if (r.g.on_done) r.g.on_done(res);
+        for (size_t i = 0; i < live_.size(); ++i) if (live_[i].get() == &r) { live_.erase(live_.begin() + long(i)); break; }
+    };
+    if (r.cancelled) { finish_tp("cancelled"); return true; }
+    if (r.g.prompt.empty() || int(r.g.prompt.size()) >= eng_.options().ctx) {
+        finish_tp("error: prompt empty or exceeds context");
+        return true;
+    }
+    try {
+        eng_.reset();
+        const bool sampled = r.g.sample.temperature > 0.f && !std::getenv("NEMO_TP_SPEC_ALWAYS");
+        std::vector<float> logits;
+        int32_t cur = eng_.prefill(r.g.prompt, sampled ? &logits : nullptr);
+        if (sampled && !logits.empty()) {
+            const float T = r.g.sample.temperature;
+            const float mx = *std::max_element(logits.begin(), logits.end());
+            const float thr = mx + T * std::log(std::max(r.g.sample.min_p, 1e-4f));
+            std::vector<std::pair<int32_t, float>> c;
+            for (size_t i = 0; i < logits.size(); ++i)
+                if (logits[i] >= thr) c.push_back({int32_t(i), logits[i]});
+            cur = pick_from(r, c, cur);
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++st_.requests;
+            st_.prompt_tokens += int64_t(r.g.prompt.size());
+            st_.prefill_tokens += int64_t(r.g.prompt.size());
+        }
+        auto emit_one = [&](int32_t tok) -> bool {
+            const bool stop = std::find(r.g.stop_tokens.begin(), r.g.stop_tokens.end(), tok) != r.g.stop_tokens.end();
+            const double t = now_ms();
+            if (!stop) {
+                if (r.t_first == 0) r.t_first = t;
+                r.t_last = t;
+                ++r.generated;
+                if (r.g.on_token) r.g.on_token(tok);
+            }
+            if (stop) { finish_tp("stop"); return true; }
+            if (r.generated >= r.g.max_tokens) { finish_tp("length"); return true; }
+            return false;
+        };
+        if (emit_one(cur)) return true;
+
+        const bool use_spec = use_mtp_ && (!sampled || eng_.can_sample_spec());
+        const auto pick = [&](std::vector<std::pair<int32_t, float>>& c, int32_t greedy) { return pick_from(r, c, greedy); };
+        while (!is_cancelled()) {
+            if (eng_.pos() + 16 >= eng_.options().ctx) { finish_tp("length"); return true; }
+            if (use_spec) {
+                const auto sp0 = eng_.spec_stats();
+                const auto toks = sampled ? eng_.spec_round_sampled(cur, r.g.sample.temperature, r.g.sample.min_p, pick) : eng_.spec_round(cur);
+                const auto sp1 = eng_.spec_stats();
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    st_.decode_rounds += 1;
+                    st_.decode_tokens += int64_t(toks.size());
+                    st_.spec_rounds += (sp1.rounds - sp0.rounds);
+                    st_.spec_drafted += (sp1.drafted - sp0.drafted);
+                    st_.spec_accepted += (sp1.accepted - sp0.accepted);
+                }
+                for (int32_t tok : toks) {
+                    if (emit_one(tok)) return true;
+                }
+                cur = toks.back();
+            } else {
+                cur = eng_.step(cur, sampled ? &logits : nullptr);
+                if (sampled && !logits.empty()) {
+                    const float T = r.g.sample.temperature;
+                    const float mx = *std::max_element(logits.begin(), logits.end());
+                    const float thr = mx + T * std::log(std::max(r.g.sample.min_p, 1e-4f));
+                    std::vector<std::pair<int32_t, float>> c;
+                    for (size_t i = 0; i < logits.size(); ++i)
+                        if (logits[i] >= thr) c.push_back({int32_t(i), logits[i]});
+                    cur = pick_from(r, c, cur);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    st_.decode_rounds += 1;
+                    st_.decode_tokens += 1;
+                }
+                if (emit_one(cur)) return true;
+            }
+        }
+        finish_tp("cancelled");
+    } catch (const std::exception& e) {
+        finish_tp(std::string("error: ") + e.what());
+    }
+    return true;
 }
 
 }  // namespace nemo

@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <functional>
+#include <utility>
 #include <vector>
 
 #include "model/config.hpp"
@@ -23,6 +25,12 @@ namespace nemo {
 struct EngineOptions;
 struct SpecStats;
 
+// Sampling rule for spec_round_sampled: pick() draws one token from (token, logit) candidates; candidates below pfloor x the top probability may be missing.
+struct TpPick {
+    float temperature = 1.f, pfloor = 1e-4f;
+    std::function<int32_t(std::vector<std::pair<int32_t, float>>&, int32_t greedy)> pick;
+};
+
 class TpEngine {
 public:
     TpEngine(const std::vector<sycl::queue*>& queues, const std::string& model_dir, const EngineOptions& opt);
@@ -30,6 +38,9 @@ public:
     int32_t step(int32_t token, std::vector<float>* logits_out = nullptr);
     int32_t prefill(const std::vector<int32_t>& toks, std::vector<float>* logits_out = nullptr);
     std::vector<int32_t> spec_round(int32_t tn);
+    std::vector<int32_t> spec_round_sampled(int32_t tn, const TpPick& pick);  // same, drawing from the target distribution
+    bool can_sample_spec() const;
+    const std::vector<int32_t>& last_round() const;  // the tokens the last round verified: tn, drafts
     // Teacher-forced scoring: runs toks (M <= 12) through the multi-row path, returns [M][vocab] logits.
     void forward_rows(const std::vector<int32_t>& toks, std::vector<float>& all);
     void screen_report() const;  // two-pass output head against the full W8 head, over the forward_rows calls so far

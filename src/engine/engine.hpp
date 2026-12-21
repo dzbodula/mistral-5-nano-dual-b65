@@ -19,6 +19,8 @@
 #include <thread>
 
 #include "vision/image.hpp"
+#include <functional>
+#include <utility>
 #include <vector>
 
 #include "model/catalog.hpp"
@@ -103,6 +105,9 @@ public:
     // returns the newly decided tokens (accepted drafts + the trunk's next token; the last
     // element is the next round's tn). Greedy acceptance.
     std::vector<int32_t> spec_round(int32_t tn);
+    // Tensor-parallel engine: the same round with tokens drawn by pick(candidates, greedy) instead of the argmax (see TpPick).
+    std::vector<int32_t> spec_round_sampled(int32_t tn, float temperature, float pfloor, const std::function<int32_t(std::vector<std::pair<int32_t, float>>&, int32_t)>& pick);
+    bool can_sample_spec() const;
     // Multi-session MTP (sessions > 1): one speculative round for session s, which must not be in
     // a micro-batch in flight. Every session keeps the batch convention between rounds: MTP KV
     // filled up to pos-2, carry = trunk hidden of pos-1 (filled by every forward, saved in GDP
@@ -110,7 +115,8 @@ public:
     // drafts] with batch-row numerics (the same tokens as batched decode); samp (optional) asks
     // for per-row candidates (spec_candidates). spec_commit(acc, next) keeps tn + acc drafts:
     // GDP rollback, MTP KV fill, carry, position.
-    bool mtp_enabled() const { return mtp_ != nullptr; }
+    bool is_tp() const { return tp_ != nullptr; }
+    bool mtp_enabled() const { return tp_ ? (opt_.mtp > 0) : (mtp_ != nullptr); }
     struct SpecProposal {
         std::vector<int32_t> drafts;  // D tokens
         std::vector<int32_t> vfy;     // D + 1 greedy trunk tokens (after tn, after each draft)
@@ -216,7 +222,7 @@ public:
     int cpu_prefill_rows() const { return bmiss_[0] ? kCpuPfRows : 0; }
     int cache_window() const { return kDynWindow; }
     void cache_update();
-    double expert_cache_coverage() const { return cache_coverage_; }
+    double expert_cache_coverage() const { return tp_ ? 1.0 : cache_coverage_; }
     // Adds this run's router usage to the expert profile, writes it (if opt.expert_profile is set)
     // and returns this run's trunk expert-cache hit rate.
     double save_expert_profile();

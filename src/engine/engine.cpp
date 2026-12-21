@@ -1981,12 +1981,14 @@ void Engine::run_chunk(int M, int base, int buf, int mode) {
 }
 
 int Engine::kv_pages_total() const {
+    if (tp_) return (opt_.ctx + 63) / 64;
     for (auto& d : devs_)
         if (d->kv_layers) return d->kv.pages();
     return 0;
 }
 
 int Engine::kv_free_pages() const {
+    if (tp_) return std::max(0, (opt_.ctx - pos_) / 64);
     int f = 1 << 30;
     for (auto& d : devs_)
         if (d->kv_layers) f = std::min(f, d->kv.free_pages());
@@ -2719,6 +2721,15 @@ void Engine::spec_commit(int acc) {
 
 const SpecStats& Engine::spec_stats() const {
     return tp_ ? tp_->spec_stats() : spec_;
+}
+
+bool Engine::can_sample_spec() const { return tp_ && tp_->can_sample_spec(); }
+
+std::vector<int32_t> Engine::spec_round_sampled(int32_t tn, float temperature, float pfloor, const std::function<int32_t(std::vector<std::pair<int32_t, float>>&, int32_t)>& pick) {
+    if (!tp_) throw std::runtime_error("spec_round_sampled: --tp only");
+    auto out = tp_->spec_round_sampled(tn, TpPick{temperature, pfloor, pick});
+    pos_ = tp_->pos();
+    return out;
 }
 
 std::vector<int32_t> Engine::spec_round(int32_t tn) {

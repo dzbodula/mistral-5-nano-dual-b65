@@ -160,7 +160,8 @@ private:
     int32_t pick(Req& r, int mb, int row, int32_t greedy);
     int32_t pick_from(Req& r, std::vector<std::pair<int32_t, float>>& cand, int32_t greedy);
     bool prefill_images(Req& r);
-    bool step();  // one scheduling step; false when idle
+    bool step();
+    bool step_tp();  // one scheduling step; false when idle
     Req* spec_candidate();
     void spec_step(Req& r);
     bool spec2_ok() const;                 // exactly two sessions decode, nothing else to do

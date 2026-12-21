@@ -369,6 +369,15 @@ int main(int argc, char** argv) {
             else if (a == "--expert-profile") opt.expert_profile = next();
             else if (a == "--swap-gb") so.swap_gb = std::stod(next());
             else if (a == "--static-cache") opt.static_cache = true;
+            else if (a == "--tp") { opt.tp = true; n_gpus = 2; opt.sessions = 1; opt.vision = false; so.prefix_cache = false; }
+            else if (a == "--tp-wire") opt.tp_wire = next();
+            else if (a == "--tp-w8-router") opt.tp_w8_router = true;
+            else if (a == "--tp-w4-ffn") opt.tp_w4_ffn = true;
+            else if (a == "--tp-w4-dense") opt.tp_w4_dense = true;
+            else if (a == "--tp-w4-lm") opt.tp_w4_lm = true;
+            else if (a == "--draft-vocab") opt.draft_vocab = std::stoi(next());
+            else if (a == "--lookup") opt.lookup = std::stoi(next());
+            else if (a == "--tree") opt.tp_tree = std::stoi(next());
             else throw std::runtime_error("unknown option " + a);
         }
         if (model.empty()) throw std::runtime_error("--model required");

@@ -12,6 +12,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <random>
 #include <vector>
 #include "engine/engine.hpp"
 #include "engine/tp_engine.hpp"
@@ -20,7 +21,8 @@ static double now_s() { return std::chrono::duration<double>(std::chrono::steady
 
 int main(int argc, char** argv) {
     std::string model, jobs, out, score, ref_write, ref_read;
-    int score_m = 4;
+    int score_m = 4, samp_n = 0;
+    float samp_t = 1.f;
     nemo::EngineOptions opt;
     opt.tp = true;
     opt.mtp = std::getenv("M5_OLD") ? 3 : 5;  // the most drafts per round; the fast path stops earlier when the drafter is unsure
@@ -36,6 +38,8 @@ int main(int argc, char** argv) {
         else if (a == "--score-m") score_m = std::stoi(next());
         else if (a == "--ref-write") ref_write = next();
         else if (a == "--ref-read") ref_read = next();
+        else if (a == "--samptest") samp_n = std::stoi(next());
+        else if (a == "--temp") samp_t = std::stof(next());
         else if (a == "--ctx") opt.ctx = std::stoi(next());
         else if (a == "--mtp") opt.mtp = std::stoi(next());
         else if (a == "--lookup") opt.lookup = std::stoi(next());
@@ -136,6 +140,67 @@ int main(int argc, char** argv) {
             if (fr) std::fclose(fr);
         }
 
+        if (samp_n > 0) {
+            // Are sampled drafting rounds exact? Draw the next one and two tokens samp_n times per prompt and compare with the probabilities of plain steps.
+            std::ifstream f(jobs);
+            std::string line;
+            std::mt19937_64 rng(std::getenv("M5_SEED") ? std::atol(std::getenv("M5_SEED")) : 1);
+            const float T = samp_t, minp = 0.005f;
+            auto dist = [&](const std::vector<float>& l) {
+                const float mx = *std::max_element(l.begin(), l.end());
+                std::map<int32_t, double> p;
+                double z = 0;
+                for (size_t i = 0; i < l.size(); ++i) { const double e = std::exp(double(l[i] - mx) / T); if (e >= minp) p[int32_t(i)] = e, z += e; }
+                for (auto& x : p) x.second /= z;
+                return p;
+            };
+            auto draw = [&](std::vector<std::pair<int32_t, float>>& c, int32_t) {
+                std::sort(c.begin(), c.end());
+                float mx = -1e30f; for (auto& x : c) mx = std::max(mx, x.second);
+                double z = 0; std::vector<double> w; for (auto& x : c) { double e = std::exp(double(x.second - mx) / T); if (e < minp) e = 0; w.push_back(e); z += e; }
+                double u = std::uniform_real_distribution<double>(0, z)(rng);
+                for (size_t i = 0; i < w.size(); ++i) { u -= w[i]; if (u < 0) return c[i].first; }
+                return c.back().first;
+            };
+            auto tv = [&](const std::map<int32_t, double>& p, const std::map<int32_t, long>& n, long N) { double d = 0; for (auto& x : p) d += std::fabs(x.second - (n.count(x.first) ? double(n.at(x.first)) / N : 0.0)); for (auto& x : n) if (!p.count(x.first)) d += double(x.second) / N; return d / 2; };
+            auto noise = [&](const std::map<int32_t, double>& p, long N) { std::vector<int32_t> id; std::vector<double> w; for (auto& x : p) id.push_back(x.first), w.push_back(x.second); std::discrete_distribution<int> D(w.begin(), w.end()); std::vector<double> t; for (int r = 0; r < 400; ++r) { std::map<int32_t, long> n; for (long i = 0; i < N; ++i) ++n[id[size_t(D(rng))]]; t.push_back(tv(p, n, N)); } std::sort(t.begin(), t.end()); return std::pair<double, double>(t[200], t[380]); };
+            while (std::getline(f, line)) {
+                std::istringstream is(line); std::string name; int cap; is >> name >> cap; std::vector<int32_t> ids; for (int32_t t; is >> t;) ids.push_back(t);
+                if (name == "warm") continue;
+                // the most open position among the first 40 greedy tokens
+                std::vector<float> l;
+                eng.reset();
+                std::vector<int32_t> g{eng.prefill(ids)};
+                double hb = -1; size_t cut = 0;
+                for (int i = 0; i < 40; ++i) {
+                    const int32_t nx = eng.step(g.back(), &l);
+                    double h = 0; for (auto& x : dist(l)) h -= x.second * std::log(x.second);
+                    if (h > hb) hb = h, cut = g.size() - 1;
+                    g.push_back(nx);
+                }
+                const int32_t tn = g[cut];
+                ids.insert(ids.end(), g.begin(), g.begin() + long(cut));
+                // the probabilities, from the full W8 head on exactly the rows a round verifies
+                eng.reset(); eng.prefill(ids); eng.spec_round_sampled(tn, nemo::TpPick{T, minp, draw});
+                const std::vector<int32_t> rows = eng.last_round();
+                eng.reset(); eng.prefill(ids); eng.forward_rows(rows, l);
+                const size_t V = l.size() / rows.size();
+                const auto p1 = dist(std::vector<float>(l.begin(), l.begin() + long(V))), p2 = dist(std::vector<float>(l.begin() + long(V), l.begin() + long(2 * V)));
+                const int32_t a1 = rows[1];
+                std::map<int32_t, long> n1, n2; long N2 = 0, em = 0;
+                for (int r = 0; r < samp_n; ++r) {
+                    eng.reset(); eng.prefill(ids);
+                    const auto o = eng.spec_round_sampled(tn, nemo::TpPick{T, minp, draw});
+                    ++n1[o[0]]; em += long(o.size());
+                    if (o[0] == a1 && o.size() > 1) ++n2[o[1]], ++N2;
+                }
+                const auto q1 = noise(p1, samp_n);
+                std::printf("SAMPLE %-8s T %.2f first token: %zu choices, distance %.4f (pure chance: median %.4f, 95%% %.4f)", name.c_str(), T, p1.size(), tv(p1, n1, samp_n), q1.first, q1.second);
+                if (N2 > 50) { const auto q2 = noise(p2, N2); std::printf("; second: %zu choices, n %ld, distance %.4f (median %.4f, 95%% %.4f)", p2.size(), N2, tv(p2, n2, N2), q2.first, q2.second); }
+                std::printf("; %.2f tok/round\n", double(em) / samp_n); std::fflush(stdout);
+            }
+            return 0;
+        }
         if (!jobs.empty()) {
             std::ifstream f(jobs);
             std::string line;

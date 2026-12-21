@@ -1,7 +1,7 @@
 // Output head in two passes: a W4 head screens the vocabulary, the W8 head decides.
 //  * gemm_w4a8_fast: W4-g32 weights as native 4-bit DPAS operands (two's complement nibbles, no unpacking), 64-byte-wide 2D blocks,
 //    one contiguous K slice per thread, weights bypass the caches (each byte is read once per launch).
-//  * argmax_rescore: every row whose W4 logit is within `delta` of the W4 maximum (up to 512 rows) is scored again with the W8 row and
+//  * argmax_rescore: every row whose W4 logit is within `delta` of the W4 maximum (up to kMaxCand rows) is scored again with the W8 row and
 //    the same int8 activations as the full W8 head, and the best of those wins. The answer differs from the full W8 head only if the W4
 //    error at the true maximum exceeds delta.
 #pragma once
@@ -80,17 +80,19 @@ sycl::event gemm_w4a8_fast(sycl::queue& q, const uint8_t* s4, const uint16_t* dT
     });
 }
 
+constexpr int kMaxCand = 2048;
 // logits [M][ld] from the W4 head (n = 131072 rows here); qs / d: the W8 head (row-major values and FP16 scales); a: the activations.
-// host_keys[m] gets the same key argmax_key_rows would give for the W8 logits. ncand (optional, device) [M]: rows rescored.
+// host_keys[m] gets the same key argmax_key_rows would give for the W8 logits. ncand (optional) [M]: rows rescored.
+// For sampling: pdelta (device) replaces delta at run time and host_cand [M][kMaxCand] receives every rescored row as (float bits of the W8 logit) << 32 | token.
 inline sycl::event argmax_rescore(sycl::queue& q, const float* logits, int n, int ld, const int8_t* qs, const uint16_t* d, const ActQ8& a, float delta, int offset,
-                                  uint64_t* host_keys, int32_t* ncand = nullptr) {
+                                  uint64_t* host_keys, int32_t* ncand = nullptr, const float* pdelta = nullptr, uint64_t* host_cand = nullptr) {
     namespace esimd = sycl::ext::intel::esimd;
-    constexpr int WG = 64, B = 256, MAXC = 512;
+    constexpr int WG = 64, B = 256, MAXC = kMaxCand;
     const int M = a.M, K = a.K, Mpad = a.Mpad, KB = K / 32, nb = n / (WG * B);  // blocks of 256 logits per thread
     const int8_t* xq = a.q;
     const float* xs = a.s;
     return q.parallel_for(sycl::nd_range<1>(size_t(M) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        // SLM: [64] maxima | count | [512] rows | [K] activations | [KB] scales | [64] keys
+        // SLM: [64] maxima | count | [kMaxCand] rows | [K] activations | [KB] scales | [64] keys
         constexpr uint32_t OMX = 0, OCN = 256, OID = 320, OX = OID + MAXC * 4, KMAX = 4096, OS = OX + KMAX, OSC = OS + KMAX / 32 * 4, END = OSC + 512;
         esimd::slm_init<END>();
         const int m = int(it.get_group(0)), lid = int(it.get_local_id(0));
@@ -109,7 +111,7 @@ inline sycl::event argmax_rescore(sycl::queue& q, const float* logits, int n, in
             esimd::slm_scalar_store<float>(OS + kb * 4, xs[size_t(kb) * Mpad + m]);
         }
         esimd::barrier();
-        const float thr = esimd::hmax<float>(esimd::slm_block_load<float, WG>(OMX)) - delta;
+        const float thr = esimd::hmax<float>(esimd::slm_block_load<float, WG>(OMX)) - (pdelta ? *pdelta : delta);
         for (int i = 0; i < nb; ++i) {
             if (float(bm[i]) < thr) continue;
             esimd::simd<float, B> v = esimd::block_load<float, B>(L + i * B, esimd::properties{esimd::alignment<16>});
@@ -148,6 +150,7 @@ inline sycl::event argmax_rescore(sycl::queue& q, const float* logits, int n, in
                 esimd::simd<float, 8> cf = c;
                 score += esimd::reduce<float>(esimd::simd<float, 8>(cf * sw * sx), std::plus<>());
             }
+            if (host_cand) host_cand[size_t(m) * MAXC + c] = (uint64_t(sycl::bit_cast<uint32_t>(score)) << 32) | uint32_t(row + offset);
             // the usual key: order-preserving bits of the score above, lower row wins ties
             uint32_t u = sycl::bit_cast<uint32_t>(score);
             u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
