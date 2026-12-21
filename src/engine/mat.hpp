@@ -4,7 +4,9 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
+#include <cstdlib>
 
+#include "kernels/gemm_fast_esimd.hpp"
 #include "kernels/gemm_w8a8_esimd.hpp"
 #include "kernels/gemv_bf16_esimd.hpp"
 #include "kernels/gemv_mt_esimd.hpp"
@@ -13,6 +15,12 @@
 namespace nemo {
 
 namespace k = nemo::kernels;
+
+// Kernels rewritten for the B65 (gemm_fast, packed experts); M5_OLD=1 in the environment runs the previous ones for A/B.
+inline bool m5_fast() {
+    static const bool f = std::getenv("M5_OLD") == nullptr;
+    return f;
+}
 
 struct Mat {
     const uint16_t* bf16 = nullptr;
@@ -50,6 +58,12 @@ struct Mat {
             if (N >= 65536) return k::gemm_w4a8_ks2d_32<2, 4>(q, q4, dT, a, y, ldy, N);
             if (N <= 2048 && K >= 3072) return k::gemm_w4a8_ks2d_32<2, 4>(q, q4, dT, a, y, ldy, N);
             return k::gemm_w4a8_ks2d_32<2, 8>(q, q4, dT, a, y, ldy, N);
+        }
+        if (m5_fast() && a.Mpad == 16) {
+            if (K == 768) return k::gemm_w8a8_fast<2, 6, 2, 0, 2>(q, qs, dT, a, y, ldy, N);
+            if (K == 2048) return k::gemm_w8a8_fast<2, 4, 2, 0, 0>(q, qs, dT, a, y, ldy, N);
+            if (K >= 6144 && K % 1024 == 0) return k::gemm_w8a8_fast<1, 16, 1, 0, 2>(q, qs, dT, a, y, ldy, N);
+            if (K >= 3072 && K % 512 == 0) return k::gemm_w8a8_fast<1, 8, 1, 0, 2>(q, qs, dT, a, y, ldy, N);
         }
         if (K == 768) return k::gemm_w8a8_ks1d<2, 4>(q, qs, dT, a, y, ldy, N);
         if (K >= 3072) return k::gemm_w8a8_ks2d<2, 8>(q, qs, dT, a, y, ldy, N);

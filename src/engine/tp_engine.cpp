@@ -18,7 +18,10 @@
 
 #include "engine/engine.hpp"
 #include "engine/mat.hpp"
+#include "kernels/expert_fast_esimd.hpp"
+#include "kernels/expert_packed_esimd.hpp"
 #include "kernels/gdp_decode.hpp"
+#include "kernels/gdp_fast_esimd.hpp"
 #include "kernels/mxfp4_expert_esimd.hpp"
 #include "kernels/small_ops.hpp"
 #include "kernels/sparse_mqa_decode.hpp"
@@ -99,6 +102,10 @@ struct TDev {
     float* uG = nullptr;
     uint32_t* uMask = nullptr;
     int32_t* uN = nullptr;
+    sycl::half *zPk = nullptr, *hPk = nullptr;  // packed-expert activations (expert_packed_esimd.hpp)
+    int32_t* gdp_apply = nullptr;               // tokens of the previous step to replay into the GDP state
+    int32_t* uN10 = nullptr;                    // constant: experts per token
+    uint32_t* mask1 = nullptr;                  // constant: every expert used by row 0
     float* yPart = nullptr;
     k::ActQ8 aq{};
     uint64_t* argmax_part = nullptr;  // [kMaxM * 256] (supports top-2 reduction!)
@@ -192,6 +199,7 @@ struct TBlock {
     gdp::SmallParams gdp_small{};
     float *gdp_state = nullptr, *gdp_conv = nullptr;
     float *snap_state = nullptr, *snap_conv = nullptr;  // [(kMaxM - 1) * state/conv]
+    float *gdp_xlog = nullptr, *gdp_ulog = nullptr;     // replay log of the last step (gdp_fast_esimd.hpp)
     Mat attn_qkvi, attn_wo, idx_wq_b;
     float *idx_qn_w = nullptr, *idx_qn_b = nullptr, *idx_kn_w = nullptr, *idx_kn_b = nullptr;
     int kv_layer = -1;
@@ -202,6 +210,34 @@ struct TBlock {
     uint8_t* cache_vram = nullptr;
     const uint8_t** slot_table = nullptr;  // [512]: VRAM ptr for e%2==g, nullptr for peer's experts
 };
+
+// Routed experts of one block for M rows (packed slots): ids / gates / slots -> y [M][ldy] (768 wide, this GPU's hidden half).
+template <class PF>
+void routed_packed(sycl::queue& q, TDev& d, int M, int E, const float* z, int ldz, float* y, int ldy, float clamp, PF&& P) {
+    if (M == 1) {
+        P("rx pack", k::expert_pack_act<1>(q, z, ldz, 1, d.zPk));
+        P("rx up", k::expert_up_pk<1, 1, 2, 2>(q, d.slots, d.uN10, E, d.zPk, d.hPk, clamp));
+        P("rx down", k::expert_down_pk<1, 1, 2, 4, 2>(q, d.slots, d.uN10, d.mask1, E, d.hPk, 1, 1, d.yPart));
+        P("rx combine", k::expert_combine_m1(q, d.yPart, d.gw, E, y));
+        return;
+    }
+    const int maxU = std::min(k::kTreeMaxU, M * E);
+    P("rx dedupe", k::expert_dedupe_tree(q, d.ids, d.gw, d.slots, M, E, d.uSlots, d.uG, d.uMask, d.uN));
+    if (M <= 4) {
+        P("rx pack", k::expert_pack_act<4>(q, z, ldz, M, d.zPk));
+        P("rx up", k::expert_up_pk<4, 1, 2, 1>(q, d.uSlots, d.uN, maxU, d.zPk, d.hPk, clamp));
+        P("rx down", k::expert_down_pk<4, 1, 1, 8, 2>(q, d.uSlots, d.uN, d.uMask, maxU, d.hPk, M, k::kTreeTok, d.yPart));
+    } else if (M <= 8) {
+        P("rx pack", k::expert_pack_act<8>(q, z, ldz, M, d.zPk));
+        P("rx up", k::expert_up_pk<8, 1, 2, 2>(q, d.uSlots, d.uN, maxU, d.zPk, d.hPk, clamp));
+        P("rx down", k::expert_down_pk<8, 1, 2, 4, 2>(q, d.uSlots, d.uN, d.uMask, maxU, d.hPk, M, k::kTreeTok, d.yPart));
+    } else {
+        P("rx pack", k::expert_pack_act<16>(q, z, ldz, M, d.zPk));
+        P("rx up", k::expert_up_pk<8, 2, 1, 2>(q, d.uSlots, d.uN, maxU, d.zPk, d.hPk, clamp));
+        P("rx down", k::expert_down_pk<8, 2, 1, 4, 2>(q, d.uSlots, d.uN, d.uMask, maxU, d.hPk, M, k::kTreeTok, d.yPart));
+    }
+    P("rx combine", k::expert_combine_fast<10>(q, d.yPart, d.uG, d.uMask, d.uN, M, y, ldy));
+}
 
 struct TpEngine::Impl {
     ModelConfig cfg;
@@ -235,6 +271,8 @@ struct TpEngine::Impl {
     uint64_t* key_host = nullptr;      // [2][32] (up to kMaxM keys per GPU)
     uint64_t* mtp_key_host = nullptr;  // [2][16] (up to 4 rows x top-2 keys per GPU)
     int pos = 0, epoch = 0;
+    int32_t* apply_host = nullptr;
+    int gdp_pending = 0;  // tokens of the last trunk step that stay (all of them unless a draft was rejected)
     double coverage = 0;
     long timeouts = 0;
 
@@ -254,6 +292,8 @@ struct TpEngine::Impl {
 
     std::map<std::string, std::pair<double, size_t>> prof;
     int prof_steps = 0;
+    int32_t* un_host = nullptr;  // profile only: unique experts per block of the last step
+    double un_sum = 0, un_n = 0;
 
     std::vector<float> f32(const std::string& name) const {
         const auto& t = ck.at(name);
@@ -392,8 +432,11 @@ void TpEngine::Impl::load() {
                 b->gdp_small.dt_bias = d.upload(slice(dtb, h0, NHG));
                 b->gdp_small.o_norm = d.upload(slice(onorm, size_t(h0) * gdp::kDv, GL::kGate));
                 b->gdp_state = d.dev<float>(GL::kStateFloats);
-                b->gdp_conv = d.dev<float>(GL::kConvStateFloats);
-                if (has_mtp) {
+                b->gdp_conv = m5_fast() ? nullptr : d.dev<float>(GL::kConvStateFloats);
+                if (m5_fast()) {
+                    b->gdp_xlog = d.dev<float>(k::gdp_xlog_floats<NHG>());
+                    b->gdp_ulog = d.dev<float>(k::gdp_ulog_floats<NHG>());
+                } else if (has_mtp) {
                     b->snap_state = d.dev<float>(size_t(kMaxM) * GL::kStateFloats);
                     b->snap_conv = d.dev<float>(size_t(kMaxM) * GL::kConvStateFloats);
                 }
@@ -541,6 +584,13 @@ void TpEngine::Impl::load() {
         d.zVnni = d.dev<sycl::half>(24 * 512);
         d.hVnni = d.dev<sycl::half>(size_t(k::kTreeMaxU) * 64 * 512);
         d.ids = d.dev<int32_t>(size_t(kMaxM) * 16);
+        d.zPk = d.dev<sycl::half>(48 * 16 * 16);
+        d.hPk = d.dev<sycl::half>(size_t(k::kTreeMaxU) * 128 * 16 * 16);
+        d.uN10 = d.dev<int32_t>(16);
+        d.gdp_apply = d.dev<int32_t>(16);
+        d.mask1 = d.dev<uint32_t>(k::kTreeMaxU);
+        d.q->fill(d.uN10, int32_t(cfg.experts_per_tok), 16);
+        d.q->fill(d.mask1, 1u, k::kTreeMaxU).wait();
         d.tree_parent = d.dev<int32_t>(16);
         d.tree_mask = d.dev<uint32_t>(16);
         d.tree_base = d.dev<int32_t>(4);
@@ -586,6 +636,7 @@ void TpEngine::Impl::load() {
     }
     tok_host = dv[0].host<int32_t>(16);
     n_host = dv[0].host<int32_t>(16);
+    apply_host = dv[0].host<int32_t>(16);
     epoch_host = dv[0].host<int32_t>(16);
     err_host = dv[0].host<int32_t>(16);
     mtp_tok_host = dv[0].host<int32_t>(16);
@@ -599,6 +650,10 @@ void TpEngine::Impl::load() {
     key_host = dv[0].host<uint64_t>(64);
     mtp_key_host = dv[0].host<uint64_t>(32);
     std::memset(err_host, 0, 64);
+    if (opt.profile) {
+        un_host = dv[0].host<int32_t>(128);
+        std::memset(un_host, 0, 512);
+    }
 }
 
 // Direct-to-VRAM streaming TP2 half-expert loader: reads MXFP4 routed experts from NVMe shards
@@ -631,6 +686,7 @@ void TpEngine::Impl::load_experts_direct() {
             if (!stage[b][g]) throw std::runtime_error("tp direct loader: staging malloc_host failed");
         }
 
+    uint8_t* pack_tmp[2] = {nullptr, nullptr};
     auto load_layer = [&](int l, const std::vector<ExpertRef>& refs, TBlock* b0, TBlock* b1) {
         TBlock* bs[2] = {b0, b1};
         std::vector<const uint8_t*> table[2] = {std::vector<const uint8_t*>(512, nullptr),
@@ -710,6 +766,18 @@ void TpEngine::Impl::load_experts_direct() {
             has_prev[cur_buf] = true;
             cur_buf ^= 1;
         }
+        if (m5_fast()) {  // re-order each slot for the packed kernels (same bits, same size)
+            constexpr int B = 32;
+            for (int g = 0; g < 2; ++g) {
+                sycl::queue& q = *dv[g].q;
+                if (!pack_tmp[g]) pack_tmp[g] = sycl::malloc_device<uint8_t>(size_t(B) * half_slot, q);
+                if (!pack_tmp[g]) throw std::runtime_error("tp: no VRAM for the expert re-order buffer");
+                for (int e0 = 0; e0 < 512; e0 += B) {
+                    q.memcpy(pack_tmp[g], bs[g]->cache_vram + size_t(e0) * half_slot, size_t(B) * half_slot);
+                    for (int e = 0; e < B; ++e) k::expert_pack_slot(q, pack_tmp[g] + size_t(e) * half_slot, bs[g]->cache_vram + size_t(e0 + e) * half_slot);
+                }
+            }
+        }
         dv[0].q->wait();
         dv[1].q->wait();
     };
@@ -725,6 +793,8 @@ void TpEngine::Impl::load_experts_direct() {
 
     for (int b = 0; b < 2; ++b)
         for (int g = 0; g < 2; ++g) sycl::free(stage[b][g], *dv[0].q);
+    for (int g = 0; g < 2; ++g)
+        if (pack_tmp[g]) sycl::free(pack_tmp[g], *dv[g].q);
     for (int fd : fds) ::close(fd);
 
     coverage = double(cached) / (double(n_trunk) * 512.0);
@@ -814,13 +884,15 @@ void TpEngine::reset() {
     m.pend_tok.clear();
     m.hist.clear();
     m.spec = {};
+    m.gdp_pending = 0;
     for (int g = 0; g < 2; ++g) {
         m.dv[g].q->wait();
         m.dv[g].kvseq.release(m.dv[g].kv);
         for (auto& b : m.blk[g])
             if (b->gdp_state) {
                 m.dv[g].q->memset(b->gdp_state, 0, GL::kStateFloats * 4);
-                m.dv[g].q->memset(b->gdp_conv, 0, GL::kConvStateFloats * 4);
+                if (b->gdp_xlog) m.dv[g].q->memset(b->gdp_xlog, 0, k::gdp_xlog_floats<NHG>() * 4);
+                else m.dv[g].q->memset(b->gdp_conv, 0, GL::kConvStateFloats * 4);
             }
         m.dv[g].q->wait();
     }
@@ -840,6 +912,7 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
     const int ldu = (M == 1 ? D : kRed);
 
     q.memcpy(d.mqs->n, n_host, sizeof(int32_t));
+    if (m5_fast()) q.memcpy(d.gdp_apply, apply_host, sizeof(int32_t));
     if (use_tree) {
         q.memcpy(d.tree_parent, tree_parent_host, size_t(M) * sizeof(int32_t));
         q.memcpy(d.tree_mask, tree_mask_host, size_t(M) * sizeof(uint32_t));
@@ -901,7 +974,8 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
 
         if (b.spec.mixer == MixerKind::GDP) {
             MM("gdp gemv", b.gdp_proj, d.x, d.proj, GL::kProjRows);
-            P("gdp core", k::gdp_decode<NHG>(q, d.proj, b.gdp_state, b.gdp_conv, b.gdp_small, d.mix, {}, M,
+            if (b.gdp_xlog) P("gdp core", k::gdp_step<NHG>(q, d.proj, b.gdp_state, b.gdp_xlog, b.gdp_ulog, d.gdp_apply, b.gdp_small, d.mix, M));
+            else P("gdp core", k::gdp_decode<NHG>(q, d.proj, b.gdp_state, b.gdp_conv, b.gdp_small, d.mix, {}, M,
                                              GL::kProjRows, GL::kGate,
                                              save_snap ? b.snap_state : nullptr,
                                              save_snap ? b.snap_conv : nullptr,
@@ -938,7 +1012,10 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
             MM("shared expert", b.sh_w1, d.h, d.t, b.ffn_hidden);
             P("act", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
             MM("shared expert", b.sh_w2, d.t, d.u, ldu);
-            if (M == 1) {
+            if (m5_fast()) {
+                routed_packed(q, d, M, cfg.experts_per_tok, d.gz + 512, 1280, d.u + D, kRed, cfg.act_clamp, P);
+                if (evs && un_host) q.memcpy(un_host + g * 64 + b.moe_ordinal, d.uN, 4);
+            } else if (M == 1) {
                 P("routed experts", k::expert_up_half_v3<16, 3>(q, d.slots, cfg.experts_per_tok, d.gz + 512, d.eh));
                 P("routed experts", k::expert_down_half_v3<4, 4>(q, d.slots, cfg.experts_per_tok, d.eh, d.gw, d.u + D));
             } else if (use_xmx_moe && use_dedup_mt) {
@@ -964,7 +1041,7 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
             }
             AR(d.u, kRed, kRed);
             P("routed experts", k::rmsnorm(q, d.u + D, b.routed_norm, d.yn768, 768, eps, M, kRed));
-            MM("routed experts", b.latent_up, d.yn768, d.u2, D);
+            MM("latent up", b.latent_up, d.yn768, d.u2, D);
             write_then_next(b.ffn_write, d.u2, bi);
         }
     }
@@ -1024,7 +1101,7 @@ void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool us
         P("mtp", k::embed_rows(q, embed_host, mtp_tok_host, d.u2, D, M));
         P("mtp", k::rmsnorm(q, d.u2, mtp_norm_in[0], d.mtp_in, D, eps, M));
     } else {
-        const float* Hsrc = use_mtp_h ? d.mtp_h : d.mtpH;
+        const float* Hsrc = use_mtp_h ? d.mtp_h : (m5_fast() ? d.pHm : d.mtpH);  // fast: the verified rows are read where the trunk left them
         P("mtp", k::rmsnorm(q, Hsrc, mtp_norm_in[1], d.mtp_in, D, eps, M));
     }
     MM("mtp", mtp_linear_half[g], d.mtp_in, d.mtpX, D);
@@ -1055,7 +1132,9 @@ void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool us
     MM("mtp", b.sh_w1, d.h, d.t, b.ffn_hidden);
     P("mtp", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
     MM("mtp", b.sh_w2, d.t, d.u, M == 1 ? D : kRed);
-    if (M == 1) {
+    if (m5_fast()) {
+        routed_packed(q, d, M, cfg.experts_per_tok, d.gz + 512, 1280, d.u + D, kRed, cfg.act_clamp, [&](const char*, sycl::event e) { P("mtp experts", std::move(e)); });
+    } else if (M == 1) {
         P("mtp", k::expert_up_half_v3<16, 3>(q, d.slots, cfg.experts_per_tok, d.gz + 512, d.eh));
         P("mtp", k::expert_down_half_v3<4, 4>(q, d.slots, cfg.experts_per_tok, d.eh, d.gw, d.u + D));
     } else if (use_xmx_moe && use_dedup_mt) {
@@ -1125,6 +1204,9 @@ void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tre
     for (int g = 0; g < 2; ++g) dv[g].kvseq.ensure(dv[g].kv, nmax);
     *n_host = n0;
     *epoch_host = ++epoch;
+    if (m5_fast() && use_tree) throw std::runtime_error("tp: the draft tree needs M5_OLD=1");
+    *apply_host = gdp_pending;
+    gdp_pending = M;
     const bool use_graph = opt.graphs && !opt.profile;
     const int ngrid = use_graph ? grid_bucket(nmax) : nmax;
     std::vector<std::pair<const char*, sycl::event>> evs;
@@ -1178,6 +1260,8 @@ void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tre
             s.second += 1;
         }
         ++prof_steps;
+        if (un_host && M > 1)
+            for (int l = 0; l < 28; ++l) un_sum += un_host[l], un_n += 1;
     }
 }
 
@@ -1300,6 +1384,21 @@ int32_t TpEngine::step(int32_t token, std::vector<float>* logits_out) {
     return out_tok;
 }
 
+void TpEngine::forward_rows(const std::vector<int32_t>& toks, std::vector<float>& all) {
+    Impl& m = *p_;
+    const int M = int(toks.size());
+    for (int i = 0; i < M; ++i) m.tok_host[i] = toks[size_t(i)];
+    int32_t o[kMaxM];
+    m.run_trunk(M, m.pos, false, false, nullptr, o);
+    const size_t vh = size_t(m.cfg.vocab / 2);
+    all.resize(size_t(M) * 2 * vh);
+    for (int r = 0; r < M; ++r)
+        for (int g = 0; g < 2; ++g) m.dv[g].q->memcpy(all.data() + (size_t(r) * 2 + size_t(g)) * vh, m.dv[g].logits + size_t(r) * vh, vh * 4);
+    m.dv[0].q->wait();
+    m.dv[1].q->wait();
+    m.pos += M;
+}
+
 int32_t TpEngine::prefill(const std::vector<int32_t>& toks, std::vector<float>* logits_out) {
     Impl& m = *p_;
     if (toks.empty()) throw std::runtime_error("prefill: empty tokens");
@@ -1320,13 +1419,13 @@ int32_t TpEngine::prefill(const std::vector<int32_t>& toks, std::vector<float>* 
         if (m.has_mtp) {
             const int known = is_last ? (M - 1) : M;
             if (known > 0) {
-                m.dv[1].q->memcpy(m.dv[1].mtpH, m.dv[1].pHm, size_t(known) * D * sizeof(float)).wait();
+                if (!m5_fast()) m.dv[1].q->memcpy(m.dv[1].mtpH, m.dv[1].pHm, size_t(known) * D * sizeof(float)).wait();
                 for (int i = 0; i < known; ++i) m.mtp_tok_host[i] = toks[off + size_t(i) + 1];
                 m.run_mtp(known, m.pos, false, false);
             }
             if (is_last) {
                 // Keep the final prompt token's post-norm hidden as pending for the first spec_round
-                m.dv[1].q->memcpy(m.dv[1].mtpH, m.dv[1].pHm + size_t(M - 1) * D, D * sizeof(float)).wait();
+                if (!m5_fast() || M > 1) m.dv[1].q->memcpy(m5_fast() ? m.dv[1].pHm : m.dv[1].mtpH, m.dv[1].pHm + size_t(M - 1) * D, D * sizeof(float)).wait();
                 m.pend_p0 = m.pos + M - 1;
                 m.pend_m = 1;
                 m.pend_tok.clear();
@@ -1634,7 +1733,8 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
     out.push_back(vfy[acc]);
     for (int j = 0; j < acc; ++j) m.hist.push_back(drafts[size_t(j)]);
 
-    if (acc < Dd) {
+    m.gdp_pending = acc + 1;
+    if (acc < Dd && !m5_fast()) {
         for (int g = 0; g < 2; ++g) {
             sycl::queue& q = *m.dv[g].q;
             for (auto& bp : m.blk[g]) {
@@ -1645,9 +1745,11 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
         }
     }
     // Copy accepted verified trunk hidden rows [0..acc] into GPU1's mtpH for next round
-    m.dv[1].q->memcpy(m.dv[1].mtpH, m.dv[1].pHm, size_t(acc + 1) * D * sizeof(float));
-    m.dv[0].q->wait();
-    m.dv[1].q->wait();
+    if (!m5_fast()) {
+        m.dv[1].q->memcpy(m.dv[1].mtpH, m.dv[1].pHm, size_t(acc + 1) * D * sizeof(float));
+        m.dv[0].q->wait();
+        m.dv[1].q->wait();
+    }
 
     m.pend_p0 = n;
     m.pend_m = acc + 1;
@@ -1675,6 +1777,7 @@ void TpEngine::print_profile() const {
     if (!m.prof_steps) return;
     double tot = 0;
     for (auto& [c, s] : m.prof) tot += s.first;
+    if (m.un_n > 0) std::fprintf(stderr, "[tp profile] unique experts per block (M > 1): %.1f\n", m.un_sum / m.un_n);
     std::fprintf(stderr, "[tp profile] %d steps, device time per step summed over both GPUs:\n", m.prof_steps);
     for (auto& [c, s] : m.prof)
         std::fprintf(stderr, "  %-16s %8.1f us  (%5.1f launches)\n", c.c_str(), s.first / m.prof_steps, double(s.second) / m.prof_steps);

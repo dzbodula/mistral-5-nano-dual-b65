@@ -30,6 +30,8 @@ public:
     int32_t step(int32_t token, std::vector<float>* logits_out = nullptr);
     int32_t prefill(const std::vector<int32_t>& toks, std::vector<float>* logits_out = nullptr);
     std::vector<int32_t> spec_round(int32_t tn);
+    // Teacher-forced scoring: runs toks (M <= 12) through the multi-row path, returns [M][vocab] logits.
+    void forward_rows(const std::vector<int32_t>& toks, std::vector<float>& all);
     const SpecStats& spec_stats() const;
     void reset();
     int pos() const;
