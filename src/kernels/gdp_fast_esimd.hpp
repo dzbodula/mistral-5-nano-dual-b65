@@ -8,6 +8,7 @@
 #pragma once
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
+#include "kernels/small_fast_esimd.hpp"
 #include "model/gdp_layout.hpp"
 
 namespace nemo::kernels {
@@ -18,14 +19,14 @@ template <int NH> constexpr size_t gdp_xlog_floats() { return size_t(3 + kGdpLog
 
 template <int NH, int TMAX>
 sycl::event gdp_step_impl(sycl::queue& q, const float* proj, float* state, float* xlog, float* ulog, const int32_t* apply, const gdp::SmallParams p,
-                          float* out, int T, int ld_proj, int ld_out) {
+                          float* out, int T, int ld_proj, int ld_out, int8_t* qo, float* so) {
     namespace esimd = sycl::ext::intel::esimd;
     using Lay = gdp::Layout<NH>;
     constexpr int WG = 32, R = gdp::kDv / WG, DK = gdp::kDk, C = Lay::kConvChannels;  // 2 state rows per thread
     constexpr int CH = TMAX <= 6 ? 64 : 32;                                            // conv channels in registers at a time
-    constexpr int SLM_TOK = 704, SLM_RN = SLM_TOK * TMAX, SLM_SQ = SLM_RN + 4 * TMAX;  // q[128] k[3][128] v[3][64]; norms of q, k; partial sums
+    constexpr int SLM_TOK = 704, SLM_RN = SLM_TOK * TMAX, SLM_SQ = SLM_RN + 4 * TMAX, SLM_OV = SLM_SQ + WG * TMAX;  // q[128] k[3][128] v[3][64]; norms of q, k; partial sums; outputs
     return q.parallel_for(sycl::nd_range<1>(size_t(NH) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<(SLM_SQ + WG * TMAX) * sizeof(float)>();
+        esimd::slm_init<(SLM_OV + gdp::kDv * TMAX) * sizeof(float)>();
         const int head = int(it.get_group(0)), lid = int(it.get_local_id(0));
         constexpr auto AL = esimd::properties{esimd::alignment<16>};
         float* U = ulog + size_t(head) * kGdpLogTok * kGdpLogFloats;
@@ -151,9 +152,20 @@ sycl::event gdp_step_impl(sycl::queue& q, const float* proj, float* state, float
 #pragma unroll
             for (int r = 0; r < R; ++r) o[t][r] = esimd::reduce<float>(esimd::simd<float, DK>(s[r] * qv), std::plus<>());
             o[t] *= gt[t];
-            esimd::slm_scalar_store<float>(uint32_t((SLM_SQ + t * WG + lid) * 4), esimd::reduce<float>(esimd::simd<float, R>(o[t] * o[t]), std::plus<>()));
+            if (qo) esimd::slm_block_store<float, R>(uint32_t((SLM_OV + t * gdp::kDv + lid * R) * 4), o[t], esimd::properties{esimd::alignment<4>});
+            else esimd::slm_scalar_store<float>(uint32_t((SLM_SQ + t * WG + lid) * 4), esimd::reduce<float>(esimd::simd<float, R>(o[t] * o[t]), std::plus<>()));
         }
         esimd::barrier();
+        if (qo) {  // one thread per token: normalize the head's 64 outputs and store them as the int8 activations of the output matrix
+            if (lid < T) {
+                esimd::simd<float, 64> v = esimd::slm_block_load<float, 64>(uint32_t((SLM_OV + lid * gdp::kDv) * 4));
+                esimd::simd<float, 64> nw = esimd::block_load<float, 64>(p.o_norm + head * gdp::kDv, AL);
+                const float ms = esimd::reduce<float>(esimd::simd<float, 64>(v * v), std::plus<>());
+                const float rn = esimd::rsqrt(esimd::simd<float, 1>(ms / gdp::kDv + gdp::kNormEps))[0];
+                q8_put64(esimd::simd<float, 64>(v * rn * nw), qo, so, head * gdp::kDv, lid);
+            }
+            return;
+        }
 #pragma unroll
         for (int t = 0; t < TMAX; ++t) {
             if (t >= T) continue;
@@ -166,11 +178,14 @@ sycl::event gdp_step_impl(sycl::queue& q, const float* proj, float* state, float
 
 template <int NH>
 sycl::event gdp_step(sycl::queue& q, const float* proj, float* state, float* xlog, float* ulog, const int32_t* apply, const gdp::SmallParams p, float* out, int T,
-                     int ld_proj = gdp::Layout<NH>::kProjRows, int ld_out = gdp::Layout<NH>::kGate) {
-    if (T <= 1) return gdp_step_impl<NH, 1>(q, proj, state, xlog, ulog, apply, p, out, T, ld_proj, ld_out);
-    if (T <= 4) return gdp_step_impl<NH, 4>(q, proj, state, xlog, ulog, apply, p, out, T, ld_proj, ld_out);
-    if (T <= 6) return gdp_step_impl<NH, 6>(q, proj, state, xlog, ulog, apply, p, out, T, ld_proj, ld_out);
-    return gdp_step_impl<NH, 16>(q, proj, state, xlog, ulog, apply, p, out, T, ld_proj, ld_out);
+                     int ld_proj = gdp::Layout<NH>::kProjRows, int ld_out = gdp::Layout<NH>::kGate, ActQ8* aq = nullptr) {
+    int8_t* qo = aq ? aq->q : nullptr;
+    float* so = aq ? aq->s : nullptr;
+    if (aq) q8_desc(*aq, T, gdp::Layout<NH>::kGate);
+    if (T <= 1) return gdp_step_impl<NH, 1>(q, proj, state, xlog, ulog, apply, p, out, T, ld_proj, ld_out, qo, so);
+    if (T <= 4) return gdp_step_impl<NH, 4>(q, proj, state, xlog, ulog, apply, p, out, T, ld_proj, ld_out, qo, so);
+    if (T <= 6) return gdp_step_impl<NH, 6>(q, proj, state, xlog, ulog, apply, p, out, T, ld_proj, ld_out, qo, so);
+    return gdp_step_impl<NH, 16>(q, proj, state, xlog, ulog, apply, p, out, T, ld_proj, ld_out, qo, so);
 }
 
 }  // namespace nemo::kernels

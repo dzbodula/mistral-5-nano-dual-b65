@@ -22,6 +22,7 @@
 #include "kernels/expert_packed_esimd.hpp"
 #include "kernels/gdp_decode.hpp"
 #include "kernels/gdp_fast_esimd.hpp"
+#include "kernels/small_fast_esimd.hpp"
 #include "kernels/mxfp4_expert_esimd.hpp"
 #include "kernels/small_ops.hpp"
 #include "kernels/sparse_mqa_decode.hpp"
@@ -107,7 +108,7 @@ struct TDev {
     int32_t* uN10 = nullptr;                    // constant: experts per token
     uint32_t* mask1 = nullptr;                  // constant: every expert used by row 0
     float* yPart = nullptr;
-    k::ActQ8 aq{};
+    k::ActQ8 aq{}, aq2{};  // aq2: the router's input, made together with the mixer's
     uint64_t* argmax_part = nullptr;  // [kMaxM * 256] (supports top-2 reduction!)
     std::unique_ptr<k::MqaScratch> mqs;
     KvPool kv;   // replicated KV: 8 trunk attention layers (+ 1 MTP attention layer when mtp > 0)
@@ -202,6 +203,7 @@ struct TDev {
         q->wait();
         if (mqs) mqs->free(*q);
         aq.free(*q);
+        aq2.free(*q);
         for (void* p : allocs) sycl::free(p, *q);
     }
 };
@@ -230,30 +232,40 @@ struct TBlock {
 
 // Routed experts of one block for M rows (packed slots): ids / gates / slots -> y [M][ldy] (768 wide, this GPU's hidden half).
 template <class PF>
-void routed_packed(sycl::queue& q, TDev& d, int M, int E, const float* z, int ldz, float* y, int ldy, float clamp, PF&& P) {
+void routed_packed(sycl::queue& q, TDev& d, int M, int E, const float* z, int ldz, float* y, int ldy, float clamp, PF&& P, bool ready = false) {
     if (M == 1) {
-        P("rx pack", k::expert_pack_act<1>(q, z, ldz, 1, d.zPk));
+        if (!ready) P("rx pack", k::expert_pack_act<1>(q, z, ldz, 1, d.zPk));
         P("rx up", k::expert_up_pk<1, 1, 2, 2>(q, d.slots, d.uN10, E, d.zPk, d.hPk, clamp));
         P("rx down", k::expert_down_pk<1, 1, 2, 4, 2>(q, d.slots, d.uN10, d.mask1, E, d.hPk, 1, 1, d.yPart));
         P("rx combine", k::expert_combine_m1(q, d.yPart, d.gw, E, y));
         return;
     }
     const int maxU = std::min(k::kTreeMaxU, M * E);
-    P("rx dedupe", k::expert_dedupe_tree(q, d.ids, d.gw, d.slots, M, E, d.uSlots, d.uG, d.uMask, d.uN));
+    if (!ready) P("rx dedupe", k::expert_dedupe_tree(q, d.ids, d.gw, d.slots, M, E, d.uSlots, d.uG, d.uMask, d.uN));
     if (M <= 4) {
-        P("rx pack", k::expert_pack_act<4>(q, z, ldz, M, d.zPk));
+        if (!ready) P("rx pack", k::expert_pack_act<4>(q, z, ldz, M, d.zPk));
         P("rx up", k::expert_up_pk<4, 1, 2, 1>(q, d.uSlots, d.uN, maxU, d.zPk, d.hPk, clamp));
         P("rx down", k::expert_down_pk<4, 1, 1, 8, 2>(q, d.uSlots, d.uN, d.uMask, maxU, d.hPk, M, k::kTreeTok, d.yPart));
     } else if (M <= 8) {
-        P("rx pack", k::expert_pack_act<8>(q, z, ldz, M, d.zPk));
+        if (!ready) P("rx pack", k::expert_pack_act<8>(q, z, ldz, M, d.zPk));
         P("rx up", k::expert_up_pk<8, 1, 2, 2>(q, d.uSlots, d.uN, maxU, d.zPk, d.hPk, clamp));
         P("rx down", k::expert_down_pk<8, 1, 2, 4, 2>(q, d.uSlots, d.uN, d.uMask, maxU, d.hPk, M, k::kTreeTok, d.yPart));
     } else {
-        P("rx pack", k::expert_pack_act<16>(q, z, ldz, M, d.zPk));
+        if (!ready) P("rx pack", k::expert_pack_act<16>(q, z, ldz, M, d.zPk));
         P("rx up", k::expert_up_pk<8, 2, 1, 2>(q, d.uSlots, d.uN, maxU, d.zPk, d.hPk, clamp));
         P("rx down", k::expert_down_pk<8, 2, 1, 4, 2>(q, d.uSlots, d.uN, d.uMask, maxU, d.hPk, M, k::kTreeTok, d.yPart));
     }
     P("rx combine", k::expert_combine_fast<10>(q, d.yPart, d.uG, d.uMask, d.uN, M, y, ldy));
+}
+
+// Router outputs + distinct experts + packed inputs, for routed_packed(..., ready = true).
+sycl::event router_ready(sycl::queue& q, TDev& d, const float* gz, const float* bias, float scale, const uint8_t* const* table, int E, int M) {
+    if (E != 10) throw std::runtime_error("tp: the fused router expects 10 experts per token");
+    auto go = [&](auto tok) { return k::router_fused<10, decltype(tok)::value>(q, gz, 1280, bias, scale, table, d.ids, d.gw, d.slots, d.uSlots, d.uG, d.uMask, d.uN, d.zPk, M); };
+    if (M == 1) return go(std::integral_constant<int, 1>{});
+    if (M <= 4) return go(std::integral_constant<int, 4>{});
+    if (M <= 8) return go(std::integral_constant<int, 8>{});
+    return go(std::integral_constant<int, 16>{});
 }
 
 struct TpEngine::Impl {
@@ -631,6 +643,7 @@ void TpEngine::Impl::load() {
         d.uN = d.dev<int32_t>(16);
         d.yPart = d.dev<float>(size_t(k::kTreeMaxU) * k::kTreeTok * k::kLatent);
         d.aq = k::ActQ8::alloc(*d.q, 16, hmax);
+        d.aq2 = k::ActQ8::alloc(*d.q, 16, D);
         d.epoch = d.dev<int32_t>(16);
         d.q->memset(d.epoch, 0, 64);
         d.argmax_part = d.dev<uint64_t>(size_t(kMaxM) * 256);
@@ -936,7 +949,7 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
     auto& bl = blk[g];
     const float eps = cfg.norm_eps;
     const bool sparse = ngrid > k::mqa::kTopK;
-    const int ldu = (M == 1 ? D : kRed);
+    const int ldu = (M == 1 && !m5_fast() ? D : kRed);
 
     q.memcpy(d.mqs->n, n_host, sizeof(int32_t));
     if (m5_fast()) q.memcpy(d.gdp_apply, apply_host, sizeof(int32_t));
@@ -973,7 +986,23 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
             P(cat, mat.mm(q, x, M, y, ldy));
         }
     };
+    // Fused path (fast): normalized vectors arrive already quantized in d.aq (next matrix) and d.aq2 (router); W8 weights only.
+    const bool fz = m5_fast() && opt.w8 && opt.tp_w8_router && !opt.tp_w4_ffn && !opt.tp_w4_dense && !use_tree;
+    auto MQ = [&](const char* cat, const Mat& mat, const k::ActQ8& a, float* y, int ldy) { P(cat, mat.mm_xmx(q, a, y, ldy)); };
+    auto step = [&](const k::WriteCoef* wc, const float* u2, const k::ReadCoef& r1, const float* nw1, float* x1, const TBlock* rt) {
+        P("residual", k::wide_step(q, d.S, wc ? *wc : k::WriteCoef{}, wc ? d.u : nullptr, ldu, u2, r1, nw1, x1, d.aq, rt != nullptr, rt ? rt->moe_read : k::ReadCoef{},
+                                   rt ? rt->moe_pre_norm : nullptr, d.aq2, D, eps, M));
+    };
     auto write_then_next = [&](const k::WriteCoef& wc, const float* u2, int bi) {
+        if (fz) {
+            if (bi + 1 < nb) {
+                TBlock& n = *bl[size_t(bi + 1)];  // attention blocks also read the FP32 vector (indexer)
+                step(&wc, u2, n.attn_read, n.attn_norm, n.spec.mixer == MixerKind::GDP ? nullptr : d.x, n.moe_ordinal >= 0 ? &n : nullptr);
+            } else {
+                step(&wc, u2, ro, final_norm[g], d.x, nullptr);
+            }
+            return;
+        }
         if (bi + 1 < nb) {
             TBlock& n = *bl[size_t(bi + 1)];
             if (n.moe_ordinal >= 0)
@@ -989,17 +1018,26 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
     for (int bi = 0; bi < nb; ++bi) {
         TBlock& b = *bl[size_t(bi)];
         const bool moe = b.moe_ordinal >= 0;
-        if (bi == 0) {
+        if (bi == 0 && fz) {
+            step(nullptr, nullptr, b.attn_read, b.attn_norm, b.spec.mixer == MixerKind::GDP ? nullptr : d.x, moe ? &b : nullptr);
+        } else if (bi == 0) {
             if (moe) P("residual", k::wide_read_norm(q, d.S, b.moe_read, b.moe_pre_norm, d.r, D, eps, {}, M));
             P("residual", k::wide_read_norm(q, d.S, b.attn_read, b.attn_norm, d.x, D, eps, {}, M));
         }
 
-        if (moe) {
+        if (moe && fz) {
+            MQ("router", b.gate_down, d.aq2, d.gz, 1280);
+            P("router", router_ready(q, d, d.gz, b.router_bias, cfg.routed_scale, b.slot_table, cfg.experts_per_tok, M));
+        } else if (moe) {
             MM("router", b.gate_down, d.r, d.gz, 1280);
             P("router", k::router_topk(q, d.gz, b.router_bias, cfg.routed_scale, d.ids, d.gw, nullptr, nullptr, {}, b.slot_table, d.slots, M, 1280));
         }
 
-        if (b.spec.mixer == MixerKind::GDP) {
+        if (b.spec.mixer == MixerKind::GDP && fz) {
+            MQ("gdp gemv", b.gdp_proj, d.aq, d.proj, GL::kProjRows);
+            P("gdp core", k::gdp_step<NHG>(q, d.proj, b.gdp_state, b.gdp_xlog, b.gdp_ulog, d.gdp_apply, b.gdp_small, d.mix, M, GL::kProjRows, GL::kGate, &d.aq));
+            MQ("gdp gemv", b.gdp_wo, d.aq, d.u, ldu);
+        } else if (b.spec.mixer == MixerKind::GDP) {
             MM("gdp gemv", b.gdp_proj, d.x, d.proj, GL::kProjRows);
             if (b.gdp_xlog) P("gdp core", k::gdp_step<NHG>(q, d.proj, b.gdp_state, b.gdp_xlog, b.gdp_ulog, d.gdp_apply, b.gdp_small, d.mix, M));
             else P("gdp core", k::gdp_decode<NHG>(q, d.proj, b.gdp_state, b.gdp_conv, b.gdp_small, d.mix, {}, M,
@@ -1009,7 +1047,8 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
                                              use_tree ? d.tree_parent : nullptr));
             MM("gdp gemv", b.gdp_wo, d.mix, d.u, ldu);
         } else {
-            MM("attn gemv", b.attn_qkvi, d.x, d.proj, kAttnRows);
+            if (fz) MQ("attn gemv", b.attn_qkvi, d.aq, d.proj, kAttnRows);
+            else MM("attn gemv", b.attn_qkvi, d.x, d.proj, kAttnRows);
             const k::KvView kvv = d.kv.view(d.kvseq.table(), b.kv_layer);
             P("attn core", k::attn_store_kv<NHA>(q, d.proj, b.idx_kn_w, b.idx_kn_b, cfg.dsa_norm_eps, kvv, d.mqs->n, d.wi, M, kAttnRows));
             if (sparse) {
@@ -1027,20 +1066,33 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
             continue;
         }
 
-        P("residual", k::wide_write_read(q, d.S, b.attn_write, d.u, nullptr, b.ffn_read, b.ffn_norm, d.h, false, {}, nullptr, nullptr, D, eps, M, ldu));
+        if (fz) step(&b.attn_write, nullptr, b.ffn_read, b.ffn_norm, nullptr, nullptr);
+        else P("residual", k::wide_write_read(q, d.S, b.attn_write, d.u, nullptr, b.ffn_read, b.ffn_norm, d.h, false, {}, nullptr, nullptr, D, eps, M, ldu));
 
         if (b.spec.ffn == FfnKind::Dense) {
-            MM("dense ffn", b.ffn_w1, d.h, d.t, b.ffn_hidden);
-            P("act", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
-            MM("dense ffn", b.ffn_w2, d.t, d.u, ldu);
+            if (fz) {
+                MQ("dense ffn", b.ffn_w1, d.aq, d.t, b.ffn_hidden);
+                P("act", k::act_q8(q, d.t, b.ffn_hidden, cfg.act_clamp, d.aq, M));
+                MQ("dense ffn", b.ffn_w2, d.aq, d.u, ldu);
+            } else {
+                MM("dense ffn", b.ffn_w1, d.h, d.t, b.ffn_hidden);
+                P("act", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
+                MM("dense ffn", b.ffn_w2, d.t, d.u, ldu);
+            }
             AR(d.u, D, ldu);
             write_then_next(b.ffn_write, nullptr, bi);
         } else {
-            MM("shared expert", b.sh_w1, d.h, d.t, b.ffn_hidden);
-            P("act", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
-            MM("shared expert", b.sh_w2, d.t, d.u, ldu);
+            if (fz) {
+                MQ("shared expert", b.sh_w1, d.aq, d.t, b.ffn_hidden);
+                P("act", k::act_q8(q, d.t, b.ffn_hidden, cfg.act_clamp, d.aq, M));
+                MQ("shared expert", b.sh_w2, d.aq, d.u, ldu);
+            } else {
+                MM("shared expert", b.sh_w1, d.h, d.t, b.ffn_hidden);
+                P("act", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
+                MM("shared expert", b.sh_w2, d.t, d.u, ldu);
+            }
             if (m5_fast()) {
-                routed_packed(q, d, M, cfg.experts_per_tok, d.gz + 512, 1280, d.u + D, kRed, cfg.act_clamp, P);
+                routed_packed(q, d, M, cfg.experts_per_tok, d.gz + 512, 1280, d.u + D, kRed, cfg.act_clamp, P, fz);
                 if (evs && un_host) q.memcpy(un_host + g * 64 + b.moe_ordinal, d.uN, 4);
             } else if (M == 1) {
                 P("routed experts", k::expert_up_half_v3<16, 3>(q, d.slots, cfg.experts_per_tok, d.gz + 512, d.eh));
@@ -1067,8 +1119,13 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
                 }
             }
             AR(d.u, kRed, kRed);
-            P("routed experts", k::rmsnorm(q, d.u + D, b.routed_norm, d.yn768, 768, eps, M, kRed));
-            MM("latent up", b.latent_up, d.yn768, d.u2, D);
+            if (fz) {
+                P("routed norm", k::norm_q8(q, d.u + D, kRed, b.routed_norm, nullptr, d.aq, 768, eps, M));
+                MQ("latent up", b.latent_up, d.aq, d.u2, D);
+            } else {
+                P("routed experts", k::rmsnorm(q, d.u + D, b.routed_norm, d.yn768, 768, eps, M, kRed));
+                MM("latent up", b.latent_up, d.yn768, d.u2, D);
+            }
             write_then_next(b.ffn_write, d.u2, bi);
         }
     }
@@ -1080,7 +1137,7 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
     }
     const int vh = cfg.vocab / 2;
     if (!full_head) {
-        P("act q8", k::quantize_act_q8(q, d.x, D, M, D, d.aq));
+        if (!fz) P("act q8", k::quantize_act_q8(q, d.x, D, M, D, d.aq));
         P("lm head", lm_screen[g].head4(q, d.aq, d.logits, vh));
         P("lm head", k::argmax_rescore(q, d.logits, vh, vh, lm[g].qs, lm[g].d, d.aq, screen_delta, g * vh, key_host + g * 32));
     } else if (M == 1) {
@@ -1127,25 +1184,39 @@ void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool us
         }
     };
 
+    const bool fz = m5_fast() && b.sh_w1.qs && b.gate_down.qs && b.attn_qkvi.qs && mtp_linear_half[g].qs && !use_tree;
+    auto MQ = [&](const char* cat, const Mat& mat, const k::ActQ8& a, float* y, int ldy) { P(cat, mat.mm_xmx(q, a, y, ldy)); };
     // 1) Sharded mtp_linear: GPU0 does embed half, GPU1 does hidden half -> 1 P2P allreduce!
     if (g == 0) {
         P("mtp", k::embed_rows(q, embed_host, mtp_tok_host, d.u2, D, M));
-        P("mtp", k::rmsnorm(q, d.u2, mtp_norm_in[0], d.mtp_in, D, eps, M));
+        P("mtp", fz ? k::norm_q8(q, d.u2, D, mtp_norm_in[0], nullptr, d.aq, D, eps, M) : k::rmsnorm(q, d.u2, mtp_norm_in[0], d.mtp_in, D, eps, M));
     } else {
         const float* Hsrc = use_mtp_h ? d.mtp_h : (m5_fast() ? d.pHm : d.mtpH);  // fast: the verified rows are read where the trunk left them
-        P("mtp", k::rmsnorm(q, Hsrc, mtp_norm_in[1], d.mtp_in, D, eps, M));
+        P("mtp", fz ? k::norm_q8(q, Hsrc, D, mtp_norm_in[1], nullptr, d.aq, D, eps, M) : k::rmsnorm(q, Hsrc, mtp_norm_in[1], d.mtp_in, D, eps, M));
     }
-    MM("mtp", mtp_linear_half[g], d.mtp_in, d.mtpX, D);
+    if (fz) MQ("mtp", mtp_linear_half[g], d.aq, d.mtpX, D);
+    else MM("mtp", mtp_linear_half[g], d.mtp_in, d.mtpX, D);
     AR(d.mtpX, D, D);
 
     // 2) Pre-attention shortcut MoE routing
-    P("mtp", k::rmsnorm(q, d.mtpX, b.moe_pre_norm, d.r, D, eps, M));
-    MM("mtp", b.gate_down, d.r, d.gz, 1280);
-    P("mtp", k::router_topk(q, d.gz, b.router_bias, cfg.routed_scale, d.ids, d.gw, nullptr, nullptr, {}, b.slot_table, d.slots, M, 1280));
+    if (fz) {
+        P("mtp", k::norm_q8(q, d.mtpX, D, b.moe_pre_norm, nullptr, d.aq, D, eps, M));
+        MQ("mtp", b.gate_down, d.aq, d.gz, 1280);
+        P("mtp", router_ready(q, d, d.gz, b.router_bias, cfg.routed_scale, b.slot_table, cfg.experts_per_tok, M));
+    } else {
+        P("mtp", k::rmsnorm(q, d.mtpX, b.moe_pre_norm, d.r, D, eps, M));
+        MM("mtp", b.gate_down, d.r, d.gz, 1280);
+        P("mtp", k::router_topk(q, d.gz, b.router_bias, cfg.routed_scale, d.ids, d.gw, nullptr, nullptr, {}, b.slot_table, d.slots, M, 1280));
+    }
 
     // 3) Attention mixer (8 Q heads/GPU, 1 replicated KV head)
-    P("mtp", k::rmsnorm(q, d.mtpX, b.attn_norm, d.x, D, eps, M));
-    MM("mtp", b.attn_qkvi, d.x, d.proj, kAttnRows);
+    if (fz) {
+        P("mtp", k::norm_q8(q, d.mtpX, D, b.attn_norm, d.x, d.aq, D, eps, M));
+        MQ("mtp", b.attn_qkvi, d.aq, d.proj, kAttnRows);
+    } else {
+        P("mtp", k::rmsnorm(q, d.mtpX, b.attn_norm, d.x, D, eps, M));
+        MM("mtp", b.attn_qkvi, d.x, d.proj, kAttnRows);
+    }
     const k::KvView kvv = d.kv.view(d.kvseq.table(), b.kv_layer);
     P("mtp", k::attn_store_kv<NHA>(q, d.proj, b.idx_kn_w, b.idx_kn_b, cfg.dsa_norm_eps, kvv, d.mqs->n, d.wi, M, kAttnRows));
     if (sparse) {
@@ -1159,12 +1230,19 @@ void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool us
     P("mtp", k::add_rows(q, d.mtpX, d.u, nullptr, d.mtpX, size_t(M) * D));
 
     // 4) Shared expert + TP2 half-expert MXFP4 routed experts (100% resident in VRAM, 0% imbalance!)
-    P("mtp", k::rmsnorm(q, d.mtpX, b.ffn_norm, d.h, D, eps, M));
-    MM("mtp", b.sh_w1, d.h, d.t, b.ffn_hidden);
-    P("mtp", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
-    MM("mtp", b.sh_w2, d.t, d.u, M == 1 ? D : kRed);
+    if (fz) {
+        P("mtp", k::norm_q8(q, d.mtpX, D, b.ffn_norm, nullptr, d.aq, D, eps, M));
+        MQ("mtp", b.sh_w1, d.aq, d.t, b.ffn_hidden);
+        P("mtp", k::act_q8(q, d.t, b.ffn_hidden, cfg.act_clamp, d.aq, M));
+        MQ("mtp", b.sh_w2, d.aq, d.u, kRed);
+    } else {
+        P("mtp", k::rmsnorm(q, d.mtpX, b.ffn_norm, d.h, D, eps, M));
+        MM("mtp", b.sh_w1, d.h, d.t, b.ffn_hidden);
+        P("mtp", k::clamped_relu2_inplace(q, d.t, M * b.ffn_hidden, cfg.act_clamp));
+        MM("mtp", b.sh_w2, d.t, d.u, M == 1 ? D : kRed);
+    }
     if (m5_fast()) {
-        routed_packed(q, d, M, cfg.experts_per_tok, d.gz + 512, 1280, d.u + D, kRed, cfg.act_clamp, [&](const char*, sycl::event e) { P("mtp experts", std::move(e)); });
+        routed_packed(q, d, M, cfg.experts_per_tok, d.gz + 512, 1280, d.u + D, kRed, cfg.act_clamp, [&](const char*, sycl::event e) { P("mtp experts", std::move(e)); }, fz);
     } else if (M == 1) {
         P("mtp", k::expert_up_half_v3<16, 3>(q, d.slots, cfg.experts_per_tok, d.gz + 512, d.eh));
         P("mtp", k::expert_down_half_v3<4, 4>(q, d.slots, cfg.experts_per_tok, d.eh, d.gw, d.u + D));
@@ -1191,8 +1269,13 @@ void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool us
     }
     AR(d.u, kRed, kRed);
     if (M == 1) {
-        P("mtp", k::rmsnorm(q, d.u + D, b.routed_norm, d.yn768, 768, eps));
-        P("mtp", b.latent_up.gemv(q, d.yn768, d.u2));
+        if (fz) {
+            P("mtp", k::norm_q8(q, d.u + D, kRed, b.routed_norm, nullptr, d.aq, 768, eps, 1));
+            MQ("mtp", b.latent_up, d.aq, d.u2, D);
+        } else {
+            P("mtp", k::rmsnorm(q, d.u + D, b.routed_norm, d.yn768, 768, eps));
+            P("mtp", b.latent_up.gemv(q, d.yn768, d.u2));
+        }
         P("mtp", k::add_rows(q, d.mtpX, d.u, d.u2, d.mtpX, D));
     } else {
         P("mtp", k::rmsnorm(q, d.u + D, b.routed_norm, d.yn768, 768, eps, M, kRed));
@@ -1206,13 +1289,14 @@ void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool us
     if (use_tree) {
         P("mtp", k::rmsnorm(q, d.mtpX, mtp_norm[g], d.mtp_h, D, eps, M));
     } else {
-        P("mtp", k::rmsnorm(q, d.mtpX + size_t(M - 1) * D, mtp_norm[g], d.mtp_h, D, eps));
+        if (m5_fast()) P("mtp", k::norm_q8(q, d.mtpX + size_t(M - 1) * D, D, mtp_norm[g], d.mtp_h, d.aq, D, eps, 1));
+        else P("mtp", k::rmsnorm(q, d.mtpX + size_t(M - 1) * D, mtp_norm[g], d.mtp_h, D, eps));
     }
     const int vhalf = (draft_vocab > 0) ? (draft_vocab / 2) : (cfg.vocab / 2);
     float* log_ptr = (draft_vocab > 0) ? d.mtp_logits : d.logits;
     const Mat& head = (draft_vocab > 0) ? lm_draft[g] : lm[g];
     if (head.s4) {
-        P("mtp act q8", k::quantize_act_q8(q, d.mtp_h, D, n_out, D, d.aq));
+        if (use_tree) P("mtp act q8", k::quantize_act_q8(q, d.mtp_h, D, n_out, D, d.aq));
         P("mtp lm head", head.head4(q, d.aq, log_ptr, vhalf));
     } else if (n_out == 1) {
         P("mtp lm head", head.gemv(q, d.mtp_h, log_ptr));
