@@ -130,6 +130,7 @@ int main(int argc, char** argv) {
             std::printf("SCORE n %ld ppl %.4f", N, std::exp(NLL / N));
             if (fr) std::printf(" ref_ppl %.4f delta %+.3f%% KL %.5f KLmax %.3f top1 %.2f%%", std::exp(RNLL / N), 100.0 * (std::exp((NLL - RNLL) / N) - 1), KL / N, KLmax, 100.0 * AG / N);
             std::printf("\n");
+            eng.screen_report();
             std::fflush(stdout);
             if (fw) std::fclose(fw);
             if (fr) std::fclose(fr);

@@ -11,6 +11,7 @@
 #include "kernels/gemv_bf16_esimd.hpp"
 #include "kernels/gemv_mt_esimd.hpp"
 #include "kernels/gemv_w8_esimd.hpp"
+#include "kernels/lm_fast_esimd.hpp"
 
 namespace nemo {
 
@@ -27,6 +28,7 @@ struct Mat {
     const uint16_t* f16 = nullptr;  // FP16 rows padded to 32 (vision tower, gemm_f16 only)
     const int8_t* qs = nullptr;
     const uint8_t* q4 = nullptr;    // W4-g32 packed nibbles
+    const uint8_t* s4 = nullptr;    // W4-g32 as two's complement nibbles, native DPAS operands (output heads, gemm_w4a8_fast; scales in dT)
     const uint16_t* d = nullptr;
     const uint16_t* dT = nullptr;   // W8 scales transposed [K/32][Npad] for XMX DPAS GEMM
     int N = 0, K = 0;
@@ -50,6 +52,9 @@ struct Mat {
         if (qs) return k::gemv_w8_mt(q, qs, d, x, K, y, ldy, N, K, M);
         return k::gemv_bf16_mt(q, bf16, x, K, y, ldy, N, K, M);
     }
+
+    // W4 output head (s4), any M <= 16.
+    sycl::event head4(sycl::queue& q, const k::ActQ8& a, float* y, int ldy) const { return k::gemm_w4a8_fast<2, 6, 1>(q, s4, dT, a, y, ldy, N); }
 
     // Few tokens (2 <= M <= 16) via K-split XMX DPAS (W8 or 32B double-KB W4-g32, tuned on Arc Pro B65!).
     sycl::event mm_xmx(sycl::queue& q, const k::ActQ8& a, float* y, int ldy) const {

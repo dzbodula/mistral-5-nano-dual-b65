@@ -141,6 +141,23 @@ struct TDev {
         q->memcpy(d, v.data(), v.size() * sizeof(T)).wait();
         return d;
     }
+    Mat mat_s4(const std::vector<uint16_t>& v, int N, int K) {
+        Mat m;
+        m.N = N;
+        m.K = K;
+        auto qm = q8::quantize_bf16_w4(v.data(), N, K);
+        for (auto& b : qm.q4) b ^= 0x88;  // offset 8 -> two's complement
+        const int Np = k::scales_pad(N);
+        uint8_t* dq = dev<uint8_t>(size_t(Np) * (K / 2));
+        const auto dt = k::transpose_scales(qm.d.data(), N, K);
+        uint16_t* ddt = dev<uint16_t>(dt.size());
+        if (Np > N) q->memset(dq + size_t(N) * (K / 2), 0, size_t(Np - N) * (K / 2));
+        q->memcpy(dq, qm.q4.data(), qm.q4.size());
+        q->memcpy(ddt, dt.data(), dt.size() * 2).wait();
+        m.s4 = dq;
+        m.dT = ddt;
+        return m;
+    }
     Mat mat(const std::vector<uint16_t>& v, int N, int K, bool w8, bool w4 = false) {
         Mat m;
         m.N = N;
@@ -249,6 +266,11 @@ struct TpEngine::Impl {
     float readout[3]{};
     float* final_norm[2]{};
     Mat lm[2];       // full target LM head [vocab/2, D]
+    Mat lm_screen[2];  // W4 copy of the head: picks the rows the W8 head then decides (lm_fast_esimd.hpp)
+    float screen_delta = 0.f;
+    long scr_n = 0, scr_diff = 0, scr_cand = 0, scr_hist[8] = {};
+    double scr_margin = 0;
+    void screen_check(int M);
     Mat lm_draft[2]; // lossless fast draft LM head [draft_vh, D] (W4-g32 or W8)
     int draft_vocab = 0;
     // Sharded MTP block (1 block: attention + shortcut MoE)
@@ -317,10 +339,10 @@ struct TpEngine::Impl {
     }
     void load();
     void load_experts_direct();
-    void submit_mt(int g, int M, int ngrid, bool save_snap, bool use_tree, std::vector<std::pair<const char*, sycl::event>>* evs);
+    void submit_mt(int g, int M, int ngrid, bool save_snap, bool use_tree, bool full_head, std::vector<std::pair<const char*, sycl::event>>* evs);
     void submit_mtp(int g, int M, int ngrid, bool do_logits, bool use_mtp_h, bool top2, bool use_tree,
                     std::vector<std::pair<const char*, sycl::event>>* evs);
-    void run_trunk(int M, int base_pos, bool save_snap, bool use_tree, std::vector<float>* last_logits_out, int32_t* out_toks);
+    void run_trunk(int M, int base_pos, bool save_snap, bool use_tree, std::vector<float>* last_logits_out, int32_t* out_toks, bool full_head = false);
     void run_mtp_ex(int M, int p0, bool do_logits, bool use_mtp_h, bool top2, bool use_tree, int32_t* top1_out, int32_t* top2_out);
     int32_t run_mtp(int M, int p0, bool do_logits, bool use_mtp_h) {
         int32_t t1 = 0;
@@ -553,7 +575,12 @@ void TpEngine::Impl::load() {
         lm[g] = d.mat(rows_of(lmw, D, g * vh, vh), vh, D, w8, w4_lm);
         if (draft_vocab > 0) {
             // Lossless fast W4-g32 draft head over the top draft_vocab Tekken tokens (split 50/50 across GPUs)
-            lm_draft[g] = d.mat(rows_of(lmw, D, g * dvh, dvh), dvh, D, false, true);
+            const auto rows = rows_of(lmw, D, g * dvh, dvh);
+            lm_draft[g] = m5_fast() ? d.mat_s4(rows, dvh, D) : d.mat(rows, dvh, D, false, true);
+        }
+        if (m5_fast() && lm[g].qs && std::getenv("M5_FULL_HEAD") == nullptr) {
+            lm_screen[g] = d.mat_s4(rows_of(lmw, D, g * vh, vh), vh, D);
+            screen_delta = std::getenv("M5_DELTA") ? float(std::atof(std::getenv("M5_DELTA"))) : 1.25f;
         }
         int hmax = 4096;
         for (auto& b : blk[g]) hmax = std::max(hmax, b->ffn_hidden);
@@ -898,7 +925,7 @@ void TpEngine::reset() {
     }
 }
 
-void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use_tree,
+void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use_tree, bool full_head,
                                std::vector<std::pair<const char*, sycl::event>>* evs) {
     auto P = [&](const char* cat, sycl::event e) {
         if (evs) evs->emplace_back(cat, std::move(e));
@@ -1052,7 +1079,11 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
         P("misc", k::copy_f32(q, d.x, d.pHm, size_t(M) * D));
     }
     const int vh = cfg.vocab / 2;
-    if (M == 1) {
+    if (!full_head) {
+        P("act q8", k::quantize_act_q8(q, d.x, D, M, D, d.aq));
+        P("lm head", lm_screen[g].head4(q, d.aq, d.logits, vh));
+        P("lm head", k::argmax_rescore(q, d.logits, vh, vh, lm[g].qs, lm[g].d, d.aq, screen_delta, g * vh, key_host + g * 32));
+    } else if (M == 1) {
         P("lm head", lm[g].gemv(q, d.x, d.logits));
         P("lm head", k::argmax_key(q, d.logits, vh, g * vh, d.argmax_part, key_host + g * 32));
     } else {
@@ -1180,7 +1211,10 @@ void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool us
     const int vhalf = (draft_vocab > 0) ? (draft_vocab / 2) : (cfg.vocab / 2);
     float* log_ptr = (draft_vocab > 0) ? d.mtp_logits : d.logits;
     const Mat& head = (draft_vocab > 0) ? lm_draft[g] : lm[g];
-    if (n_out == 1) {
+    if (head.s4) {
+        P("mtp act q8", k::quantize_act_q8(q, d.mtp_h, D, n_out, D, d.aq));
+        P("mtp lm head", head.head4(q, d.aq, log_ptr, vhalf));
+    } else if (n_out == 1) {
         P("mtp lm head", head.gemv(q, d.mtp_h, log_ptr));
     } else if (use_xmx_mt && (head.qs || head.q4) && head.dT) {
         P("mtp act q8", k::quantize_act_q8(q, d.mtp_h, D, n_out, D, d.aq));
@@ -1197,8 +1231,9 @@ void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool us
     }
 }
 
-void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tree, std::vector<float>* last_logits_out, int32_t* out_toks) {
+void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tree, std::vector<float>* last_logits_out, int32_t* out_toks, bool full_head) {
     namespace sexp = sycl::ext::oneapi::experimental;
+    full_head = full_head || last_logits_out || !lm_screen[0].s4;
     const int n0 = base_pos + 1;
     const int nmax = base_pos + M;
     for (int g = 0; g < 2; ++g) dv[g].kvseq.ensure(dv[g].kv, nmax);
@@ -1212,7 +1247,7 @@ void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tre
     std::vector<std::pair<const char*, sycl::event>> evs;
     sycl::event done[2];
     if (use_graph) {
-        const auto gkey = std::make_tuple(M, ngrid, (int(save_snap) << 1) | int(use_tree));
+        const auto gkey = std::make_tuple(M, ngrid, (int(full_head) << 2) | (int(save_snap) << 1) | int(use_tree));
         auto it = graphs.find(gkey);
         if (it == graphs.end()) {
             std::vector<ExecGraph> arr;
@@ -1220,7 +1255,7 @@ void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tre
                 sycl::queue& q = *dv[g].q;
                 sexp::command_graph<sexp::graph_state::modifiable> gr(q.get_context(), q.get_device());
                 gr.begin_recording(q);
-                submit_mt(g, M, ngrid, save_snap, use_tree, nullptr);
+                submit_mt(g, M, ngrid, save_snap, use_tree, full_head, nullptr);
                 gr.end_recording(q);
                 arr.push_back(gr.finalize());
             }
@@ -1229,7 +1264,7 @@ void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tre
         for (int g = 0; g < 2; ++g) done[g] = dv[g].q->ext_oneapi_graph(it->second[size_t(g)]);
     } else {
         for (int g = 0; g < 2; ++g) {
-            submit_mt(g, M, ngrid, save_snap, use_tree, opt.profile ? &evs : nullptr);
+            submit_mt(g, M, ngrid, save_snap, use_tree, full_head, opt.profile ? &evs : nullptr);
             done[g] = dv[g].q->ext_oneapi_submit_barrier();
         }
     }
@@ -1384,12 +1419,60 @@ int32_t TpEngine::step(int32_t token, std::vector<float>* logits_out) {
     return out_tok;
 }
 
+// After a full-head step: run the two-pass head on the same activations and count how often its token differs from the full W8 argmax.
+void TpEngine::Impl::screen_check(int M) {
+    const size_t vh = size_t(cfg.vocab / 2);
+    uint64_t full[2][kMaxM];
+    for (int g = 0; g < 2; ++g)
+        for (int i = 0; i < M; ++i) full[g][i] = key_host[g * 32 + i];
+    int32_t* nc = sycl::malloc_host<int32_t>(2 * kMaxM, *dv[0].q);
+    std::vector<float> l4(size_t(M) * vh);
+    for (int g = 0; g < 2; ++g) {
+        TDev& d = dv[g];
+        d.aq.M = M;  // the struct describes the last recorded graph, which may have had another row count
+        d.aq.Mpad = k::ActQ8::pad(M);
+        d.aq.K = D;
+        std::memset(key_host + g * 32, 0, sizeof(uint64_t) * size_t(M));  // a row the check skips cannot pass
+        float* y = sycl::malloc_device<float>(size_t(M) * vh, *d.q);
+        lm_screen[g].head4(*d.q, d.aq, y, int(vh));
+        k::argmax_rescore(*d.q, y, int(vh), int(vh), lm[g].qs, lm[g].d, d.aq, screen_delta, g * int(vh), key_host + g * 32, nc + g * kMaxM).wait();
+        d.q->memcpy(l4.data(), y, l4.size() * 4).wait();
+        for (int i = 0; i < M; ++i) {
+            const float* L = l4.data() + size_t(i) * vh;
+            const double margin = double(*std::max_element(L, L + vh)) - double(L[size_t(k::argmax_key_index(full[g][i])) - size_t(g) * vh]);
+            if (full[g][i] > full[1 - g][i]) {  // the card that holds the winner
+                scr_margin = std::max(scr_margin, margin);
+                ++scr_hist[std::min(7, int(margin / 0.25))];
+                scr_cand += nc[g * kMaxM + i];
+            }
+        }
+        sycl::free(y, *d.q);
+    }
+    for (int i = 0; i < M; ++i) {
+        ++scr_n;
+        scr_diff += k::argmax_key_index(std::max(full[0][i], full[1][i])) != k::argmax_key_index(std::max(key_host[i], key_host[32 + i]));
+        key_host[i] = full[0][i];
+        key_host[32 + i] = full[1][i];
+    }
+    sycl::free(nc, *dv[0].q);
+}
+
+void TpEngine::screen_report() const {
+    const Impl& m = *p_;
+    if (!m.scr_n) return;
+    std::printf("SCREEN positions %ld, token differs from the full W8 head: %ld, delta %.2f, rows rescored %.1f on average, W4 margin max %.3f, by 0.25:", m.scr_n, m.scr_diff,
+                m.screen_delta, double(m.scr_cand) / double(m.scr_n), m.scr_margin);
+    for (long h : m.scr_hist) std::printf(" %ld", h);
+    std::printf("\n");
+}
+
 void TpEngine::forward_rows(const std::vector<int32_t>& toks, std::vector<float>& all) {
     Impl& m = *p_;
     const int M = int(toks.size());
     for (int i = 0; i < M; ++i) m.tok_host[i] = toks[size_t(i)];
     int32_t o[kMaxM];
-    m.run_trunk(M, m.pos, false, false, nullptr, o);
+    m.run_trunk(M, m.pos, false, false, nullptr, o, true);
+    if (m.lm_screen[0].s4 && M > 1) m.screen_check(M);
     const size_t vh = size_t(m.cfg.vocab / 2);
     all.resize(size_t(M) * 2 * vh);
     for (int r = 0; r < M; ++r)
