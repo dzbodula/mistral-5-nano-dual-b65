@@ -599,7 +599,7 @@ void TpEngine::Impl::load() {
         }
         if (m5_fast() && lm[g].qs && std::getenv("M5_FULL_HEAD") == nullptr) {
             lm_screen[g] = d.mat_s4(rows_of(lmw, D, g * vh, vh), vh, D);
-            screen_delta = std::getenv("M5_DELTA") ? float(std::atof(std::getenv("M5_DELTA"))) : 1.25f;
+            screen_delta = std::getenv("M5_DELTA") ? float(std::atof(std::getenv("M5_DELTA"))) : 2.f;
         }
         int hmax = 4096;
         for (auto& b : blk[g]) hmax = std::max(hmax, b->ffn_hidden);

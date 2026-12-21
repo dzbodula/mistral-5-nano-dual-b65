@@ -1,7 +1,7 @@
 // Output head in two passes: a W4 head screens the vocabulary, the W8 head decides.
 //  * gemm_w4a8_fast: W4-g32 weights as native 4-bit DPAS operands (two's complement nibbles, no unpacking), 64-byte-wide 2D blocks,
 //    one contiguous K slice per thread, weights bypass the caches (each byte is read once per launch).
-//  * argmax_rescore: every row whose W4 logit is within `delta` of the W4 maximum (up to 64 rows) is scored again with the W8 row and
+//  * argmax_rescore: every row whose W4 logit is within `delta` of the W4 maximum (up to 512 rows) is scored again with the W8 row and
 //    the same int8 activations as the full W8 head, and the best of those wins. The answer differs from the full W8 head only if the W4
 //    error at the true maximum exceeds delta.
 #pragma once
@@ -85,13 +85,13 @@ sycl::event gemm_w4a8_fast(sycl::queue& q, const uint8_t* s4, const uint16_t* dT
 inline sycl::event argmax_rescore(sycl::queue& q, const float* logits, int n, int ld, const int8_t* qs, const uint16_t* d, const ActQ8& a, float delta, int offset,
                                   uint64_t* host_keys, int32_t* ncand = nullptr) {
     namespace esimd = sycl::ext::intel::esimd;
-    constexpr int WG = 64, B = 256, MAXC = 64;
+    constexpr int WG = 64, B = 256, MAXC = 512;
     const int M = a.M, K = a.K, Mpad = a.Mpad, KB = K / 32, nb = n / (WG * B);  // blocks of 256 logits per thread
     const int8_t* xq = a.q;
     const float* xs = a.s;
     return q.parallel_for(sycl::nd_range<1>(size_t(M) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        // SLM: [64] maxima | count | [64] rows | [K] activations | [KB] scales | [64] keys
-        constexpr uint32_t OMX = 0, OCN = 256, OID = 320, OX = 576, KMAX = 4096, OS = OX + KMAX, OSC = OS + KMAX / 32 * 4, END = OSC + 512;
+        // SLM: [64] maxima | count | [512] rows | [K] activations | [KB] scales | [64] keys
+        constexpr uint32_t OMX = 0, OCN = 256, OID = 320, OX = OID + MAXC * 4, KMAX = 4096, OS = OX + KMAX, OSC = OS + KMAX / 32 * 4, END = OSC + 512;
         esimd::slm_init<END>();
         const int m = int(it.get_group(0)), lid = int(it.get_local_id(0));
         const float* L = logits + size_t(m) * ld + size_t(lid) * nb * B;
@@ -126,13 +126,12 @@ inline sycl::event argmax_rescore(sycl::queue& q, const float* logits, int n, in
         }
         esimd::barrier();
         const int cnt = esimd::slm_scalar_load<int32_t>(OCN);
-        float score = -1e30f;
-        int row = 0;
-        if (lid < cnt) {
-            row = esimd::slm_scalar_load<int32_t>(OID + lid * 4);
+        uint64_t key = 0;
+        for (int c = lid; c < cnt && c < MAXC; c += WG) {
+            const int row = esimd::slm_scalar_load<int32_t>(OID + c * 4);
             const int8_t* W = qs + size_t(row) * K;
             const sycl::half* D = reinterpret_cast<const sycl::half*>(d) + size_t(row) * KB;
-            score = 0.f;
+            float score = 0.f;
             for (int kb = 0; kb < KB; kb += 8) {
                 esimd::simd<int8_t, 256> w = esimd::block_load<int8_t, 256>(W + kb * 32);
                 esimd::simd<int8_t, 256> x = esimd::slm_block_load<int8_t, 256>(OX + kb * 32);
@@ -149,11 +148,12 @@ inline sycl::event argmax_rescore(sycl::queue& q, const float* logits, int n, in
                 esimd::simd<float, 8> cf = c;
                 score += esimd::reduce<float>(esimd::simd<float, 8>(cf * sw * sx), std::plus<>());
             }
+            // the usual key: order-preserving bits of the score above, lower row wins ties
+            uint32_t u = sycl::bit_cast<uint32_t>(score);
+            u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+            const uint64_t ky = (uint64_t(u) << 32) | uint32_t(0x7FFFFFFF - (row + offset));
+            if (ky > key) key = ky;
         }
-        // the usual key: order-preserving bits of the score above, lower row wins ties
-        uint32_t u = sycl::bit_cast<uint32_t>(score);
-        u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-        const uint64_t key = (uint64_t(u) << 32) | uint32_t(0x7FFFFFFF - (row + offset));
         esimd::slm_scalar_store<uint64_t>(OSC + lid * 8, key);
         esimd::barrier();
         if (lid == 0) {
