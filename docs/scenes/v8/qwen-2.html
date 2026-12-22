@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>V8</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0c0e12; }
+  canvas { display: block; }
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ---------- renderer / scene / camera ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0c0e12);
+scene.fog = new THREE.Fog(0x0c0e12, 28, 62);
+
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 200);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.55, 0.5, 0.72));
+composer.addPass(new OutputPass());
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight(0x9db4d6, 0x2a2622, 0.85));
+const key = new THREE.DirectionalLight(0xfff1dd, 2.2);
+key.position.set(9, 14, 7);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.camera.left = -12; key.shadow.camera.right = 12;
+key.shadow.camera.top = 12;  key.shadow.camera.bottom = -12;
+key.shadow.camera.near = 1;  key.shadow.camera.far = 40;
+scene.add(key);
+const rim = new THREE.DirectionalLight(0x88aaff, 0.7);
+rim.position.set(-9, 4, -8);
+scene.add(rim);
+
+const ground = new THREE.Mesh(
+  new THREE.CircleGeometry(36, 64),
+  new THREE.MeshStandardMaterial({ color: 0x15171c, roughness: 0.95 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -3.2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// ---------- materials ----------
+const M = {
+  steel:  new THREE.MeshStandardMaterial({ color: 0xb9bfc9, metalness: 0.85, roughness: 0.35 }),
+  crank:  new THREE.MeshStandardMaterial({ color: 0x7e848f, metalness: 0.9,  roughness: 0.3  }),
+  dark:   new THREE.MeshStandardMaterial({ color: 0x3a3e45, metalness: 0.6,  roughness: 0.6  }),
+  pan:    new THREE.MeshStandardMaterial({ color: 0x2b2e34, metalness: 0.5,  roughness: 0.7  }),
+  glass:      new THREE.MeshStandardMaterial({ color: 0x7fa3c8, metalness: 0.2, roughness: 0.25, transparent: true, opacity: 0.20, depthWrite: false, side: THREE.DoubleSide }),
+  glassHead:  new THREE.MeshStandardMaterial({ color: 0x9db8d8, metalness: 0.2, roughness: 0.25, transparent: true, opacity: 0.14, depthWrite: false, side: THREE.DoubleSide }),
+  liner:      new THREE.MeshStandardMaterial({ color: 0xa8c4dd, metalness: 0.4, roughness: 0.3,  transparent: true, opacity: 0.26, depthWrite: false, side: THREE.DoubleSide }),
+  piston: new THREE.MeshStandardMaterial({ color: 0xd7dce2, metalness: 0.8, roughness: 0.3, emissive: 0xff5a00, emissiveIntensity: 0 }),
+  valveI: new THREE.MeshStandardMaterial({ color: 0xcdd3da, metalness: 0.9, roughness: 0.25 }),
+  valveE: new THREE.MeshStandardMaterial({ color: 0xb06a45, metalness: 0.8, roughness: 0.35 }),
+  spring: new THREE.MeshStandardMaterial({ color: 0x9aa4b0, metalness: 0.8, roughness: 0.4 }),
+  porcelain: new THREE.MeshStandardMaterial({ color: 0xe8e4da, metalness: 0.1, roughness: 0.5 }),
+  flame:  new THREE.MeshBasicMaterial({ color: new THREE.Color(2.0, 0.75, 0.25), transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false })
+};
+
+// ---------- engine constants ----------
+const R = 0.85, L = 2.5;                       // crank throw, rod length
+const cylX = [-4.8, -1.6, 1.6, 4.8];
+const phaseA = [0, Math.PI / 2, 3 * Math.PI / 2, Math.PI];           // cross-plane-ish
+const phaseB = [3 * Math.PI / 4, Math.PI / 4, 7 * Math.PI / 4, 5 * Math.PI / 4];
+const fireA  = [Math.PI / 4, 7 * Math.PI / 4, 3 * Math.PI / 4, 5 * Math.PI / 4];
+const fireB  = [Math.PI, 3 * Math.PI / 2, 0, Math.PI / 2];
+
+// ---------- crankshaft ----------
+const crank = new THREE.Group();
+scene.add(crank);
+
+const mainShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 14.2, 20), M.crank);
+mainShaft.rotation.z = Math.PI / 2;
+mainShaft.castShadow = true;
+crank.add(mainShaft);
+
+const throws = [];
+for (let i = 0; i < 4; i++) {
+  throws.push({ x: cylX[i] - 0.35, phase: phaseA[i] });
+  throws.push({ x: cylX[i] + 0.35, phase: phaseB[i] });
+}
+for (const t of throws) {
+  const p = t.phase;
+  const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.19, 0.66, 16), M.crank);
+  pin.rotation.z = Math.PI / 2;
+  pin.position.set(t.x, R * Math.cos(p), R * Math.sin(p));
+  pin.castShadow = true;
+  crank.add(pin);
+  for (const s of [-1, 1]) {
+    const web = new THREE.Mesh(new THREE.BoxGeometry(0.13, R + 0.55, 0.52), M.crank);
+    web.rotation.x = p;
+    web.position.set(t.x + s * 0.3, (R / 2) * Math.cos(p), (R / 2) * Math.sin(p));
+    web.castShadow = true;
+    crank.add(web);
+  }
+  const cw = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.62, 0.8), M.crank);
+  cw.rotation.x = p;
+  cw.position.set(t.x, -0.5 * Math.cos(p), -0.5 * Math.sin(p));
+  crank.add(cw);
+}
+
+// flywheel
+const fly = new THREE.Group();
+fly.position.x = 6.95;
+crank.add(fly);
+const flyDisc = new THREE.Mesh(new THREE.CylinderGeometry(1.35, 1.35, 0.28, 40), M.dark);
+flyDisc.rotation.z = Math.PI / 2;
+flyDisc.castShadow = true;
+fly.add(flyDisc);
+const flyRing = new THREE.Mesh(new THREE.TorusGeometry(1.35, 0.06, 10, 48), M.steel);
+flyRing.rotation.y = Math.PI / 2;
+fly.add(flyRing);
+for (let i = 0; i < 6; i++) {
+  const a = i / 6 * Math.PI * 2;
+  const bolt = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.4, 8), M.steel);
+  bolt.rotation.z = Math.PI / 2;
+  bolt.position.set(0, 0.55 * Math.cos(a), 0.55 * Math.sin(a));
+  fly.add(bolt);
+}
+// front pulley
+const pulley = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.75, 0.32, 28), M.dark);
+pulley.rotation.z = Math.PI / 2;
+pulley.position.x = -6.95;
+pulley.castShadow = true;
+crank.add(pulley);
+
+// ---------- static engine body ----------
+const engine = new THREE.Group();
+scene.add(engine);
+
+const crankCase = new THREE.Mesh(new THREE.BoxGeometry(13.2, 2.8, 2.8), M.glass);
+crankCase.position.y = 0.2;
+engine.add(crankCase);
+
+const pan = new THREE.Mesh(new THREE.BoxGeometry(11.8, 0.9, 2.3), M.pan);
+pan.position.y = -1.65;
+pan.castShadow = true;
+engine.add(pan);
+const sump = new THREE.Mesh(new THREE.BoxGeometry(6.5, 0.7, 1.9), M.pan);
+sump.position.y = -2.35;
+sump.castShadow = true;
+engine.add(sump);
+
+const basePlate = new THREE.Mesh(new THREE.BoxGeometry(15, 0.3, 3.6), M.dark);
+basePlate.position.y = -3.05;
+basePlate.receiveShadow = true;
+basePlate.castShadow = true;
+engine.add(basePlate);
+for (const px of [-4.6, 4.6]) {
+  const ped = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.8, 2.4), M.dark);
+  ped.position.set(px, -2.5, 0);
+  ped.castShadow = true;
+  engine.add(ped);
+}
+
+// ---------- banks (one per side of the V) ----------
+const banks = [];
+
+function buildBank(a, phases, fires) {
+  const bank = new THREE.Group();
+  bank.rotation.x = a;
+  engine.add(bank);
+
+  const block = new THREE.Mesh(new THREE.BoxGeometry(11.9, 2.2, 2.0), M.glass);
+  block.position.y = 2.85;
+  bank.add(block);
+  const head = new THREE.Mesh(new THREE.BoxGeometry(11.9, 1.1, 1.7), M.glassHead);
+  head.position.y = 4.5;
+  bank.add(head);
+
+  const cam = new THREE.Group();
+  cam.position.y = 5.155;
+  bank.add(cam);
+  const camShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.13, 11.9, 14), M.steel);
+  camShaft.rotation.z = Math.PI / 2;
+  cam.add(camShaft);
+
+  const cyls = [];
+  for (let i = 0; i < 4; i++) {
+    const rodX = cylX[i] + (a > 0 ? -0.35 : 0.35);
+
+    const liner = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 0.98, 24, 1, true), M.liner);
+    liner.position.set(rodX, 3.44, 0);
+    bank.add(liner);
+
+    // piston
+    const pmat = M.piston.clone();
+    const piston = new THREE.Group();
+    bank.add(piston);
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.52, 24), pmat);
+    body.position.y = 0.26;
+    body.castShadow = true;
+    piston.add(body);
+    const r1 = new THREE.Mesh(new THREE.TorusGeometry(0.455, 0.025, 8, 28), M.dark);
+    r1.rotation.x = Math.PI / 2; r1.position.y = 0.42; piston.add(r1);
+    const r2 = r1.clone(); r2.position.y = 0.33; piston.add(r2);
+
+    // connecting rod (world space; engine group is untransformed)
+    const rodG = new THREE.Group();
+    scene.add(rodG);
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.11, L - 0.45, 10), M.steel);
+    shaft.position.y = L / 2;
+    shaft.castShadow = true;
+    rodG.add(shaft);
+    const big = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.26, 16), M.dark);
+    big.rotation.z = Math.PI / 2;
+    rodG.add(big);
+    const small = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.2, 12), M.dark);
+    small.rotation.z = Math.PI / 2;
+    small.position.y = L;
+    rodG.add(small);
+
+    // combustion glow
+    const flameMat = M.flame.clone();
+    const flame = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.44, 0.7, 16), flameMat);
+    bank.add(flame);
+    const fire = new THREE.PointLight(0xff8830, 0, 4.5, 2);
+    bank.add(fire);
+
+    // spark plug
+    const plug = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.5, 8), M.porcelain);
+    plug.position.set(rodX, 4.3, 0);
+    bank.add(plug);
+
+    // valves + springs + cam lobes  (side -1 = exhaust, +1 = intake)
+    const valves = [];
+    for (const side of [-1, 1]) {
+      const vx = rodX + side * 0.36;
+      const vg = new THREE.Group();
+      vg.position.set(vx, 3.82, 0);
+      bank.add(vg);
+      const vm = side < 0 ? M.valveE : M.valveI;
+      const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 1.12, 8), vm);
+      stem.position.y = 0.62;
+      vg.add(stem);
+      const headV = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.12, 0.06, 16), vm);
+      headV.position.y = 0.02;
+      vg.add(headV);
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.05, 12), M.dark);
+      cap.position.y = 1.16;
+      vg.add(cap);
+
+      const pts = [];
+      for (let k = 0; k <= 60; k++) {
+        const u = k / 60, an = u * Math.PI * 9;
+        pts.push(new THREE.Vector3(Math.cos(an) * 0.11, 0.22 + u * 0.68, Math.sin(an) * 0.11));
+      }
+      const spring = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 100, 0.024, 6), M.spring);
+      vg.add(spring);
+
+      const lg = new THREE.Group();
+      lg.position.x = vx;
+      cam.add(lg);
+      const dmax = side < 0 ? 1.5 * Math.PI : 2.5 * Math.PI;
+      lg.rotation.x = (a + Math.PI) - (a - phases[i] + dmax) / 2;   // nose points at the valve at peak lift
+      const lobeBase = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.15, 0.2, 18), M.dark);
+      lobeBase.rotation.z = Math.PI / 2;
+      lg.add(lobeBase);
+      const nose = new THREE.Mesh(new THREE.SphereGeometry(0.09, 12, 10), M.dark);
+      nose.scale.set(1.6, 2.8, 1.6);
+      nose.position.y = 0.2;
+      lg.add(nose);
+
+      valves.push({ g: vg, spring, side });
+    }
+
+    cyls.push({ rodX, a, phase: phases[i], fire: fires[i], piston, rodG, flame, flameMat, pmat, fire, valves });
+  }
+
+  banks.push({ cam, cyls, a });
+}
+
+buildBank(Math.PI / 4, phaseA, fireA);
+buildBank(-Math.PI / 4, phaseB, fireB);
+
+// ---------- animation ----------
+const clock = new THREE.Clock();
+const up = new THREE.Vector3(0, 1, 0);
+const A = new THREE.Vector3(), B = new THREE.Vector3(), D = new THREE.Vector3();
+const TAU = Math.PI * 2, CYC = 4 * Math.PI;
+let theta = 0;
+
+function tick() {
+  requestAnimationFrame(tick);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  theta += dt * 6.5;
+
+  crank.rotation.x = theta;
+
+  for (const b of banks) {
+    b.cam.rotation.x = theta / 2;
+    for (const c of b.cyls) {
+      const pinA = theta + c.phase;               // crank throw angle
+      const rel = pinA - b.a;                     // throw angle relative to cylinder axis
+      const s = Math.sin(rel);
+      const p = R * Math.cos(rel) + Math.sqrt(L * L - R * R * s * s);   // slider-crank
+
+      c.piston.position.set(c.rodX, p, 0);
+
+      A.set(c.rodX, R * Math.cos(pinA), R * Math.sin(pinA));
+      B.set(c.rodX, Math.cos(b.a) * p, Math.sin(b.a) * p);
+      D.subVectors(B, A).normalize();
+      c.rodG.position.copy(A);
+      c.rodG.quaternion.setFromUnitVectors(up, D);
+
+      // 4-stroke cycle position (0 = firing TDC)
+      const cyc = ((rel % CYC) + CYC) % CYC;
+      for (const v of c.valves) {
+        let lift = 0;
+        if (v.side < 0) { if (cyc > Math.PI && cyc < TAU) lift = Math.sin(cyc - Math.PI); }
+        else            { if (cyc > TAU && cyc < 3 * Math.PI) lift = Math.sin(cyc - TAU); }
+        v.g.position.y = 3.82 - lift * 0.3;
+        v.spring.scale.y = 1 - lift * 0.8;
+      }
+
+      // firing glow
+      const tf = ((theta - c.fire) % TAU + TAU) % TAU;
+      const fi = Math.max(0, Math.exp(-3.1 * tf) * (0.8 + 0.2 * Math.sin(theta * 17 + c.rodX * 7)));
+      c.flameMat.opacity = 0.85 * fi;
+      c.flame.visible = fi > 0.02;
+      const sy = 0.35 + 0.75 * fi, sxz = 0.55 + 0.5 * fi;
+      c.flame.scale.set(sxz, sy, sxz);
+      c.flame.position.set(c.rodX, p + 0.62 + 0.25 * fi, 0);
+      c.fire.intensity = 6 * fi;
+      c.fire.position.set(c.rodX, p + 0.9, 0);
+      c.pmat.emissiveIntensity = 0.7 * fi;
+    }
+  }
+
+  // slow drifting camera
+  const ang = t * 0.14;
+  const rad = 16.5 + Math.sin(t * 0.05) * 1.3;
+  camera.position.set(Math.sin(ang) * rad, 5.2 + Math.sin(t * 0.083) * 1.8, Math.cos(ang) * rad);
+  camera.lookAt(0, 0.9, 0);
+
+  composer.render();
+}
+tick();
+
+// ---------- resize ----------
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

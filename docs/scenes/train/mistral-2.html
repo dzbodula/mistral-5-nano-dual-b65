@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Steam Train Island</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #87ceeb; }
+  canvas { display: block; }
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+// Scene setup
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 35, 80);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 200);
+camera.position.set(0, 12, 20);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+// Lighting
+const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 0.9);
+scene.add(hemiLight);
+
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+dirLight.position.set(15, 25, 10);
+dirLight.castShadow = true;
+dirLight.shadow.mapSize.width = 1024;
+dirLight.shadow.mapSize.height = 1024;
+dirLight.shadow.camera.near = 1;
+dirLight.shadow.camera.far = 50;
+dirLight.shadow.camera.left = -20;
+dirLight.shadow.camera.right = 20;
+dirLight.shadow.camera.top = 20;
+dirLight.shadow.camera.bottom = -20;
+dirLight.shadow.bias = -0.0005;
+scene.add(dirLight);
+
+// Island
+const islandPoints = [
+  [0, 10],
+  [-4, 9.8],
+  [-7, 7],
+  [-9.5, 3],
+  [-10, 0],
+  [-9.5, -3],
+  [-7, -7],
+  [-4, -9.8],
+  [0, -10],
+  [4, -9.8],
+  [7, -7],
+  [9.5, -3],
+  [6, -3],
+  [6, 3],
+  [9.5, 3],
+  [7, 7],
+  [4, 9.8]
+];
+
+// Ensure counter-clockwise winding
+let islandArea = 0;
+for (let i = 0; i < islandPoints.length; i++) {
+  const a = islandPoints[i];
+  const b = islandPoints[(i+1)%islandPoints.length];
+  islandArea += a[0] * b[1] - b[0] * a[1];
+}
+if (islandArea < 0) {
+  islandPoints.reverse();
+}
+
+const islandShape = new THREE.Shape();
+islandPoints.forEach((p, i) => {
+  if (i === 0) islandShape.moveTo(p[0], p[1]);
+  else islandShape.lineTo(p[0], p[1]);
+});
+islandShape.closePath();
+
+const islandDepth = 2;
+const islandGeo = new THREE.ExtrudeGeometry(islandShape, {
+  depth: islandDepth,
+  bevelEnabled: false,
+  steps: 1
+});
+islandGeo.rotateX(Math.PI / 2);
+const islandMatTop = new THREE.MeshStandardMaterial({ color: 0x6b8e23, flatShading: true, roughness: 1 });
+const islandMatSide = new THREE.MeshStandardMaterial({ color: 0x8b6b4a, flatShading: true, roughness: 1 });
+const islandMesh = new THREE.Mesh(islandGeo, [islandMatTop, islandMatSide]);
+islandMesh.castShadow = true;
+islandMesh.receiveShadow = true;
+scene.add(islandMesh);
+
+// Water
+const waterGeo = new THREE.PlaneGeometry(100, 100, 20, 20);
+waterGeo.rotateX(-Math.PI / 2);
+const waterMat = new THREE.MeshStandardMaterial({ color: 0x2a6f97, roughness: 0.3, metalness: 0.1, flatShading: true });
+const water = new THREE.Mesh(waterGeo, waterMat);
+water.position.y = -0.5;
+water.receiveShadow = true;
+scene.add(water);
+const waterPositions = waterGeo.attributes.position.array.slice();
+
+// Track curve
+const trackRadius = 7;
+const numTrackPoints = 16;
+const angleOffset = Math.PI / 2;
+const trackPoints = [];
+for (let i = 0; i < numTrackPoints; i++) {
+  const angle = angleOffset + (i / numTrackPoints) * Math.PI * 2;
+  const x = trackRadius * Math.cos(angle);
+  const z = trackRadius * Math.sin(angle);
+  trackPoints.push(new THREE.Vector3(x, 0.2, z));
+}
+const trackCurve = new THREE.CatmullRomCurve3(trackPoints, true, 'centripetal');
+const trackLength = trackCurve.getLength();
+
+// Helper to create ribbon range
+function createRibbonRange(curve, width, yOffset, color, tStart, tEnd) {
+  const segments = 100;
+  const vertices = [];
+  const indices = [];
+  const halfWidth = width / 2;
+  for (let i = 0; i <= segments; i++) {
+    const t = tStart + (tEnd - tStart) * (i / segments);
+    const p = curve.getPointAt(t);
+    const tan = curve.getTangentAt(t).normalize();
+    const right = new THREE.Vector3(tan.z, 0, -tan.x).normalize();
+    const left = p.clone().addScaledVector(right, -halfWidth);
+    const rightP = p.clone().addScaledVector(right, halfWidth);
+    left.y = yOffset;
+    rightP.y = yOffset;
+    vertices.push(left.x, left.y, left.z);
+    vertices.push(rightP.x, rightP.y, rightP.z);
+  }
+  for (let i = 0; i < segments; i++) {
+    const a = i * 2;
+    const b = i * 2 + 1;
+    const c = (i+1) * 2;
+    const d = (i+1) * 2 + 1;
+    indices.push(a, b, c);
+    indices.push(b, d, c);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({ color: color, flatShading: true, roughness: 1, side: THREE.DoubleSide });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+// Track bed
+const trackBed = createRibbonRange(trackCurve, 0.9, 0.1, 0x555555, 0, 1);
+scene.add(trackBed);
+
+// Find bridge range
+let bridgeTStart = null;
+let bridgeTEnd = null;
+const bridgeSamples = 2000;
+for (let i = 0; i < bridgeSamples; i++) {
+  const t = i / bridgeSamples;
+  const p = trackCurve.getPointAt(t);
+  const inBay = p.x > 6 && Math.abs(p.z) < 3;
+  if (inBay) {
+    if (bridgeTStart === null) bridgeTStart = t;
+    bridgeTEnd = t;
+  }
+}
+if (bridgeTStart !== null && bridgeTEnd !== null) {
+  const bridgeDeck = createRibbonRange(trackCurve, 1.4, 0.05, 0x777777, bridgeTStart, bridgeTEnd);
+  scene.add(bridgeDeck);
+  // Supports
+  const supports = 6;
+  const supportMat = new THREE.MeshStandardMaterial({ color: 0x666666, flatShading: true });
+  for (let i = 0; i <= supports; i++) {
+    const t = bridgeTStart + (bridgeTEnd - bridgeTStart) * (i / supports);
+    const p = trackCurve.getPointAt(t);
+    const supportHeight = 0.55;
+    const support = new THREE.Mesh(new THREE.BoxGeometry(0.2, supportHeight, 0.2), supportMat);
+    support.position.set(p.x, 0.05 - supportHeight/2, p.z);
+    support.castShadow = true;
+    support.receiveShadow = true;
+    scene.add(support);
+  }
+}
+
+// Sleepers
+const sleeperCount = 100;
+const sleeperGeo = new THREE.BoxGeometry(0.8, 0.05, 0.15);
+const sleeperMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, flatShading: true });
+const sleeperMesh = new THREE.InstancedMesh(sleeperGeo, sleeperMat, sleeperCount);
+sleeperMesh.castShadow = true;
+sleeperMesh.receiveShadow = true;
+const dummy = new THREE.Object3D();
+for (let i = 0; i < sleeperCount; i++) {
+  const t = i / sleeperCount;
+  const p = trackCurve.getPointAt(t);
+  const tan = trackCurve.getTangentAt(t).normalize();
+  dummy.position.copy(p);
+  dummy.position.y = 0.15;
+  dummy.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tan);
+  dummy.updateMatrix();
+  sleeperMesh.setMatrixAt(i, dummy.matrix);
+}
+scene.add(sleeperMesh);
+
+// Rails
+function createRailCurve(curve, offset, segments) {
+  const points = [];
+  for (let i = 0; i < segments; i++) {
+    const t = i / segments;
+    const p = curve.getPointAt(t);
+    const tan = curve.getTangentAt(t).normalize();
+    const right = new THREE.Vector3(tan.z, 0, -tan.x).normalize();
+    const railP = p.clone().addScaledVector(right, offset);
+    railP.y = 0.2;
+    points.push(railP);
+  }
+  return new THREE.CatmullRomCurve3(points, true);
+}
+const leftRailCurve = createRailCurve(trackCurve, -0.3, 200);
+const rightRailCurve = createRailCurve(trackCurve, 0.3, 200);
+const railMat = new THREE.MeshStandardMaterial({ color: 0x333333, flatShading: true });
+const leftRailMesh = new THREE.Mesh(new THREE.TubeGeometry(leftRailCurve, 200, 0.03, 4, true), railMat);
+leftRailMesh.castShadow = true;
+scene.add(leftRailMesh);
+const rightRailMesh = new THREE.Mesh(new THREE.TubeGeometry(rightRailCurve, 200, 0.03, 4, true), railMat);
+rightRailMesh.castShadow = true;
+scene.add(rightRailMesh);
+
+// Tunnel
+function createTunnelAt(t) {
+  const p = trackCurve.getPointAt(t);
+  const tan = trackCurve.getTangentAt(t).normalize();
+  const tunnelGroup = new THREE.Group();
+  tunnelGroup.position.copy(p);
+  tunnelGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tan);
+  scene.add(tunnelGroup);
+
+  const archRadius = 1.2;
+  const archLength = 2.8;
+  const archGeo = new THREE.CylinderGeometry(archRadius, archRadius, archLength, 8, 1, true, 0, Math.PI);
+  archGeo.rotateX(Math.PI / 2);
+  archGeo.rotateZ(Math.PI / 2);
+  const archMat = new THREE.MeshStandardMaterial({ color: 0x777777, flatShading: true, roughness: 1, side: THREE.DoubleSide });
+  const arch = new THREE.Mesh(archGeo, archMat);
+  arch.position.y = 0;
+  arch.castShadow = true;
+  arch.receiveShadow = true;
+  tunnelGroup.add(arch);
+
+  const portalMat = new THREE.MeshStandardMaterial({ color: 0x888888, flatShading: true });
+  for (let side of [-1, 1]) {
+    const portalZ = side * (archLength / 2 + 0.05);
+    for (let x of [-1.1, 1.1]) {
+      const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.3, 1.4, 0.3), portalMat);
+      pillar.position.set(x, 0.5, portalZ);
+      pillar.castShadow = true;
+      tunnelGroup.add(pillar);
+    }
+    const lintel = new THREE.Mesh(new THREE.BoxGeometry(2.5, 0.3, 0.3), portalMat);
+    lintel.position.set(0, 1.2, portalZ);
+    lintel.castShadow = true;
+    tunnelGroup.add(lintel);
+  }
+
+  const hillGeo = new THREE.ConeGeometry(2.2, 1.5, 6);
+  const hillMat = new THREE.MeshStandardMaterial({ color: 0x4a6b2a, flatShading: true, roughness: 1 });
+  const hill = new THREE.Mesh(hillGeo, hillMat);
+  hill.position.set(0, 1.2 + 0.75, 0);
+  hill.castShadow = true;
+  hill.receiveShadow = true;
+  tunnelGroup.add(hill);
+}
+createTunnelAt(0.25);
+
+// Station
+function createStation() {
+  const station = new THREE.Group();
+  station.position.set(0, 0, -9);
+  scene.add(station);
+
+  const platformMat = new THREE.MeshStandardMaterial({ color: 0x999999, flatShading: true });
+  const buildingMat = new THREE.MeshStandardMaterial({ color: 0xc2a37a, flatShading: true });
+  const roofMat = new THREE.MeshStandardMaterial({ color: 0x8b2500, flatShading: true });
+
+  const platform = new THREE.Mesh(new THREE.BoxGeometry(3, 0.1, 1), platformMat);
+  platform.position.set(0, 0.05, 0.5);
+  platform.receiveShadow = true;
+  station.add(platform);
+
+  const building = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.0, 1.0), buildingMat);
+  building.position.set(0, 0.5, -0.5);
+  building.castShadow = true;
+  building.receiveShadow = true;
+  station.add(building);
+
+  const roof = new THREE.Mesh(new THREE.ConeGeometry(1.2, 0.6, 4), roofMat);
+  roof.rotation.y = Math.PI / 4;
+  roof.position.set(0, 1.3, -0.5);
+  roof.castShadow = true;
+  station.add(roof);
+
+  const door = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.6, 0.05), new THREE.MeshStandardMaterial({ color: 0x333333 }));
+  door.position.set(0, 0.3, 0.01);
+  station.add(door);
+
+  const windowMat = new THREE.MeshStandardMaterial({ color: 0x88ccff, emissive: 0x224466 });
+  for (let x of [-0.5, 0.5]) {
+    const window = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.05), windowMat);
+    window.position.set(x, 0.7, 0.01);
+    station.add(window);
+  }
+}
+createStation();
+
+// Trees
+function createTree(x, z, scale = 1) {
+  const tree = new THREE.Group();
+  tree.position.set(x, 0, z);
+  tree.scale.set(scale, scale, scale);
+  scene.add(tree);
+
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, flatShading: true });
+  const leafMat = new THREE.MeshStandardMaterial({ color: 0x2e8b57, flatShading: true });
+
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.15, 0.8, 5), trunkMat);
+  trunk.position.y = 0.4;
+  trunk.castShadow = true;
+  tree.add(trunk);
+
+  const leaf1 = new THREE.Mesh(new THREE.ConeGeometry(0.6, 1.2, 6), leafMat);
+  leaf1.position.y = 1.1;
+  leaf1.castShadow = true;
+  tree.add(leaf1);
+
+  const leaf2 = new THREE.Mesh(new THREE.ConeGeometry(0.4, 0.8, 6), leafMat);
+  leaf2.position.y = 1.6;
+  leaf2.castShadow = true;
+  tree.add(leaf2);
+}
+
+createTree(0, 0, 1.0);
+createTree(-4, 2, 1.2);
+createTree(3, 4, 1.1);
+createTree(-5, -3, 1.0);
+createTree(4, 3, 0.9);
+createTree(-2, -5, 1.1);
+createTree(7, 6, 1.0);
+createTree(-7, 5, 1.2);
+
+// Train
+function createTrain() {
+  const train = new THREE.Group();
+  const wheelGroups = [];
+
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x8b2500, flatShading: true, roughness: 0.8 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, flatShading: true, roughness: 0.9 });
+  const wheelMat = new THREE.MeshStandardMaterial({ color: 0x222222, flatShading: true });
+  const spokeMat = new THREE.MeshStandardMaterial({ color: 0xaaaaaa, flatShading: true });
+
+  const chassis = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.15, 1.8), darkMat);
+  chassis.position.y = 0.35;
+  chassis.castShadow = true;
+  chassis.receiveShadow = true;
+  train.add(chassis);
+
+  const boiler = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 0.9, 8), bodyMat);
+  boiler.rotation.x = Math.PI / 2;
+  boiler.position.set(0, 0.55, 0.2);
+  boiler.castShadow = true;
+  train.add(boiler);
+
+  const cab = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.6, 0.6), bodyMat);
+  cab.position.set(0, 0.65, -0.6);
+  cab.castShadow = true;
+  train.add(cab);
+
+  const cabRoof = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.08, 0.7), darkMat);
+  cabRoof.position.set(0, 0.98, -0.6);
+  cabRoof.castShadow = true;
+  train.add(cabRoof);
+
+  const chimney = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 0.3, 6), darkMat);
+  chimney.position.set(0, 0.9, 0.55);
+  chimney.castShadow = true;
+  train.add(chimney);
+
+  const chimneyTop = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.05, 6), darkMat);
+  chimneyTop.position.set(0, 1.05, 0.55);
+  train.add(chimneyTop);
+
+  const cowcatcher = new THREE.Mesh(new THREE.ConeGeometry(0.3, 0.3, 4), darkMat);
+  cowcatcher.rotation.x = Math.PI / 2;
+  cowcatcher.rotation.y = Math.PI / 4;
+  cowcatcher.position.set(0, 0.25, 1.0);
+  cowcatcher.castShadow = true;
+  train.add(cowcatcher);
+
+  const smokebox = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.05, 8), darkMat);
+  smokebox.rotation.x = Math.PI / 2;
+  smokebox.position.set(0, 0.55, 0.7);
+  train.add(smokebox);
+
+  const wheelRadius = 0.18;
+  const wheelWidth = 0.1;
+  const wheelPositions = [
+    { x: -0.35, y: wheelRadius, z: 0.5 },
+    { x: 0.35, y: wheelRadius, z: 0.5 },
+    { x: -0.35, y: wheelRadius, z: -0.3 },
+    { x: 0.35, y: wheelRadius, z: -0.3 },
+  ];
+  wheelPositions.forEach(pos => {
+    const wheelGroup = new THREE.Group();
+    wheelGroup.position.set(pos.x, pos.y, pos.z);
+    const wheel = new THREE.Mesh(new THREE.CylinderGeometry(wheelRadius, wheelRadius, wheelWidth, 8), wheelMat);
+    wheel.rotation.z = Math.PI / 2;
+    wheel.castShadow = true;
+    wheelGroup.add(wheel);
+    const spoke1 = new THREE.Mesh(new THREE.BoxGeometry(0.02, wheelRadius * 2, 0.02), spokeMat);
+    wheelGroup.add(spoke1);
+    const spoke2 = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.02, wheelRadius * 2), spokeMat);
+    wheelGroup.add(spoke2);
+    train.add(wheelGroup);
+    wheelGroups.push(wheelGroup);
+  });
+
+  const chimneyAnchor = new THREE.Object3D();
+  chimneyAnchor.position.set(0, 1.1, 0.55);
+  train.add(chimneyAnchor);
+
+  return { train, wheelGroups, chimneyAnchor };
+}
+
+const { train, wheelGroups, chimneyAnchor } = createTrain();
+scene.add(train);
+
+// Initial train placement
+{
+  const initialPoint = trackCurve.getPointAt(0);
+  const initialTangent = trackCurve.getTangentAt(0).normalize();
+  train.position.copy(initialPoint);
+  train.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), initialTangent);
+  train.updateMatrixWorld(true);
+}
+
+// Smoke particles
+const smokeParticles = [];
+const smokeGeo = new THREE.IcosahedronGeometry(0.08, 0);
+for (let i = 0; i < 40; i++) {
+  const mat = new THREE.MeshBasicMaterial({ color: 0xcccccc, transparent: true, opacity: 0 });
+  const mesh = new THREE.Mesh(smokeGeo, mat);
+  mesh.visible = false;
+  scene.add(mesh);
+  smokeParticles.push({
+    mesh: mesh,
+    material: mat,
+    life: 0,
+    maxLife: 1.5,
+    velocity: new THREE.Vector3()
+  });
+}
+let smokeEmitTimer = 0;
+let smokeIndex = 0;
+
+function emitSmoke(pos) {
+  const particle = smokeParticles[smokeIndex];
+  smokeIndex = (smokeIndex + 1) % smokeParticles.length;
+  particle.mesh.visible = true;
+  particle.mesh.position.copy(pos);
+  particle.mesh.scale.set(1, 1, 1);
+  particle.material.opacity = 0.8;
+  particle.life = particle.maxLife;
+  particle.velocity.set(
+    (Math.random() - 0.5) * 0.2,
+    0.8 + Math.random() * 0.4,
+    (Math.random() - 0.5) * 0.2
+  );
+}
+
+// Camera drift
+let cameraAngle = Math.PI / 4;
+const cameraRadius = 18;
+const cameraHeightBase = 10;
+
+function updateCamera(dt) {
+  cameraAngle += dt * 0.05;
+  const height = cameraHeightBase + Math.sin(cameraAngle * 0.5) * 2;
+  camera.position.x = Math.cos(cameraAngle) * cameraRadius;
+  camera.position.z = Math.sin(cameraAngle) * cameraRadius;
+  camera.position.y = height;
+  camera.lookAt(0, 1, 0);
+}
+updateCamera(0);
+
+// Resize handler
+window.addEventListener('resize', onWindowResize);
+function onWindowResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+// Animation loop
+const clock = new THREE.Clock();
+let trainDistance = 0;
+let elapsedTime = 0;
+const trainSpeed = 1.5;
+const wheelRadius = 0.18;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  elapsedTime += dt;
+
+  // Update train
+  trainDistance += trainSpeed * dt;
+  let u = (trainDistance / trackLength) % 1;
+  if (u < 0) u += 1;
+  const point = trackCurve.getPointAt(u);
+  const tangent = trackCurve.getTangentAt(u).normalize();
+  train.position.copy(point);
+  train.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tangent);
+  train.updateMatrixWorld(true);
+
+  // Update wheels
+  const wheelAngle = -trainDistance / wheelRadius;
+  wheelGroups.forEach(wg => {
+    wg.rotation.x = wheelAngle;
+  });
+
+  // Emit smoke
+  smokeEmitTimer += dt;
+  if (smokeEmitTimer > 0.08) {
+    smokeEmitTimer = 0;
+    const chimneyPos = new THREE.Vector3();
+    chimneyAnchor.getWorldPosition(chimneyPos);
+    emitSmoke(chimneyPos);
+  }
+
+  // Update smoke particles
+  for (const p of smokeParticles) {
+    if (p.life > 0) {
+      p.life -= dt;
+      if (p.life <= 0) {
+        p.mesh.visible = false;
+        p.material.opacity = 0;
+      } else {
+        p.mesh.position.addScaledVector(p.velocity, dt);
+        p.velocity.y += 0.5 * dt;
+        p.mesh.scale.addScalar(0.5 * dt);
+        p.material.opacity = Math.max(0, p.life / p.maxLife) * 0.8;
+      }
+    }
+  }
+
+  // Update water
+  const positions = waterGeo.attributes.position.array;
+  for (let i = 0; i < positions.length; i += 3) {
+    const x = waterPositions[i];
+    const z = waterPositions[i+2];
+    positions[i+1] = Math.sin(x * 0.5 + elapsedTime * 2) * 0.05 + Math.cos(z * 0.5 + elapsedTime * 2) * 0.05;
+  }
+  waterGeo.attributes.position.needsUpdate = true;
+  waterGeo.computeVertexNormals();
+
+  // Update camera
+  updateCamera(dt);
+
+  renderer.render(scene, camera);
+}
+
+animate();
+</script>
+</body>
+</html>

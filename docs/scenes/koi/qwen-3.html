@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#1e2c30}canvas{display:block}</style>
+</head>
+<body>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+/* ---------- renderer / scene / camera ---------- */
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1e2c30);
+scene.fog = new THREE.Fog(0x1e2c30, 26, 62);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth/window.innerHeight, 0.1, 200);
+
+scene.add(new THREE.HemisphereLight(0xbfd8e0, 0x2f3a2c, 0.9));
+const sun = new THREE.DirectionalLight(0xffe8c8, 1.9);
+sun.position.set(10, 16, 6);
+scene.add(sun);
+
+const POND_R = 13;
+
+/* ---------- ground, bank, pond wall ---------- */
+const bank = new THREE.Mesh(
+  new THREE.RingGeometry(POND_R, 45, 96).rotateX(-Math.PI/2),
+  new THREE.MeshStandardMaterial({color:0x3d4a36, roughness:1})
+);
+bank.position.y = 0.28;
+scene.add(bank);
+
+const wall = new THREE.Mesh(
+  new THREE.CylinderGeometry(POND_R+0.02, POND_R+0.02, 2.0, 96, 1, true),
+  new THREE.MeshStandardMaterial({color:0x2b2620, roughness:1, side:THREE.DoubleSide})
+);
+wall.position.y = -0.66;
+scene.add(wall);
+
+/* ---------- pond bottom with caustics ---------- */
+const bottomMat = new THREE.ShaderMaterial({
+  uniforms:{ uT:{value:0} },
+  vertexShader:`
+    varying vec2 vP;
+    void main(){
+      vP = position.xz;
+      gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0);
+    }`,
+  fragmentShader:`
+    uniform float uT;
+    varying vec2 vP;
+    float h(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+    float vn(vec2 p){
+      vec2 i=floor(p), f=fract(p);
+      f=f*f*(3.0-2.0*f);
+      return mix(mix(h(i),h(i+vec2(1,0)),f.x),
+                 mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);
+    }
+    void main(){
+      vec2 p=vP; float t=uT;
+      float mot = vn(p*0.8)*0.6 + vn(p*2.3)*0.4;
+      vec3 sand = mix(vec3(0.30,0.28,0.22), vec3(0.46,0.43,0.32), mot);
+      float w = sin(p.x*1.7+t*0.8)+sin((p.x*0.6+p.y*1.4)*1.3-t*0.5)
+              + sin((p.y*1.1-p.x*0.5)*1.9+t*1.1)+sin((p.x*1.2+p.y*0.7)*0.9+t*0.6);
+      float c = pow(max(1.0-abs(w)*0.25,0.0),6.0);
+      float w2 = sin(p.x*2.3-t*0.7+p.y)+sin(p.y*2.1+t*0.9-p.x);
+      c += 0.6*pow(max(1.0-abs(w2)*0.35,0.0),6.0);
+      sand += vec3(0.75,0.85,0.78)*c*0.85;
+      float r = length(p)/${POND_R.toFixed(1)};
+      sand *= 1.0 - smoothstep(0.55,1.0,r)*0.55;
+      gl_FragColor = vec4(sand,1.0);
+    }`
+});
+const bottom = new THREE.Mesh(new THREE.CircleGeometry(POND_R+1.4, 72).rotateX(-Math.PI/2), bottomMat);
+bottom.position.y = -1.5;
+scene.add(bottom);
+
+/* ---------- water surface ---------- */
+const waterMat = new THREE.ShaderMaterial({
+  uniforms:{ uT:{value:0} },
+  transparent:true, depthWrite:false,
+  vertexShader:`
+    uniform float uT;
+    varying vec3 vW;
+    float wave(vec2 p,float t){
+      return sin(p.x*0.9+t*1.1)*0.035 + sin(p.y*1.3-t*0.8)*0.03
+           + sin((p.x+p.y)*1.7+t*1.6)*0.018 + sin((p.x-p.y*0.6)*2.6-t*2.0)*0.012;
+    }
+    void main(){
+      vec3 p=position;
+      p.y += wave(p.xz,uT);
+      vec4 wp = modelMatrix*vec4(p,1.0);
+      vW = wp.xyz;
+      gl_Position = projectionMatrix*viewMatrix*wp;
+    }`,
+  fragmentShader:`
+    uniform float uT;
+    varying vec3 vW;
+    float wave(vec2 p,float t){
+      return sin(p.x*0.9+t*1.1)*0.035 + sin(p.y*1.3-t*0.8)*0.03
+           + sin((p.x+p.y)*1.7+t*1.6)*0.018 + sin((p.x-p.y*0.6)*2.6-t*2.0)*0.012;
+    }
+    void main(){
+      vec2 p=vW.xz; float e=0.12;
+      float hx = wave(p+vec2(e,0),uT)-wave(p-vec2(e,0),uT);
+      float hz = wave(p+vec2(0,e),uT)-wave(p-vec2(0,e),uT);
+      vec3 n = normalize(vec3(-hx/(2.0*e),1.0,-hz/(2.0*e)));
+      vec3 v = normalize(cameraPosition-vW);
+      float fres = pow(1.0-max(dot(n,v),0.0),3.0);
+      vec3 col = mix(vec3(0.05,0.17,0.18), vec3(0.55,0.72,0.78), fres*0.85);
+      vec3 L = normalize(vec3(0.5,0.9,0.3));
+      float spec = pow(max(dot(reflect(-L,n),v),0.0),80.0);
+      col += vec3(1.0,0.95,0.85)*spec*0.9;
+      float g = pow(max(wave(p,uT)*8.0,0.0),2.0);
+      col += vec3(0.15,0.2,0.2)*g;
+      gl_FragColor = vec4(col, 0.45+fres*0.4+spec*0.3);
+    }`
+});
+const water = new THREE.Mesh(new THREE.CircleGeometry(POND_R+0.05, 96).rotateX(-Math.PI/2), waterMat);
+water.renderOrder = 1;
+scene.add(water);
+
+/* ---------- ripple rings ---------- */
+const rippleGeo = new THREE.RingGeometry(0.86, 1.0, 48).rotateX(-Math.PI/2);
+const ripples = [];
+for(let i=0;i<12;i++){
+  const m = new THREE.Mesh(rippleGeo, new THREE.MeshBasicMaterial({
+    color:0xdfeeea, transparent:true, opacity:0, depthWrite:false
+  }));
+  m.rotation.x = 0; m.position.y = 0.03; m.renderOrder = 2; m.visible = false;
+  scene.add(m);
+  ripples.push({mesh:m, t:0});
+}
+let rippleTimer = 0.4;
+function spawnRipple(x,z){
+  const r = ripples.find(r=>!r.mesh.visible);
+  if(!r) return;
+  r.t = 0; r.mesh.visible = true; r.mesh.position.set(x,0.03,z);
+}
+function updateRipples(dt){
+  rippleTimer -= dt;
+  if(rippleTimer <= 0){
+    const a = Math.random()*Math.PI*2, rr = Math.sqrt(Math.random())*(POND_R-2);
+    spawnRipple(Math.cos(a)*rr, Math.sin(a)*rr);
+    rippleTimer = 0.6 + Math.random()*1.2;
+  }
+  for(const r of ripples){
+    if(!r.mesh.visible) continue;
+    r.t += dt;
+    const s = 0.3 + r.t*1.5;
+    r.mesh.scale.set(s,1,s);
+    r.mesh.material.opacity = 0.38*Math.max(0, 1 - r.t/2.2);
+    if(r.t > 2.2) r.mesh.visible = false;
+  }
+}
+
+/* ---------- stones around the edge ---------- */
+function stoneGeometry(){
+  const g = new THREE.IcosahedronGeometry(1, 1);
+  const p = g.attributes.position;
+  for(let i=0;i<p.count;i++){
+    const k = 1 + (Math.sin(i*12.9898)*43758.5453 % 1)*0.28;
+    p.setXYZ(i, p.getX(i)*k, p.getY(i)*k, p.getZ(i)*k);
+  }
+  g.computeVertexNormals();
+  return g;
+}
+const stoneGeos = [stoneGeometry(),stoneGeometry(),stoneGeometry(),stoneGeometry(),stoneGeometry()];
+for(let k=0;k<26;k++){
+  const a = (k/26)*Math.PI*2 + (Math.random()-0.5)*0.2;
+  const inside = Math.random() < 0.35;
+  const rad = POND_R + (inside ? -0.6-Math.random()*0.6 : 0.2+Math.random()*1.1);
+  const s = 0.45 + Math.random()*0.65;
+  const c = 0.42 + Math.random()*0.2;
+  const stone = new THREE.Mesh(
+    stoneGeos[k % stoneGeos.length],
+    new THREE.MeshStandardMaterial({color:new THREE.Color(c,c*0.97,c*0.92), roughness:0.95, flatShading:true})
+  );
+  stone.scale.set(s, s*(0.45+Math.random()*0.3), s*(0.8+Math.random()*0.4));
+  stone.position.set(Math.cos(a)*rad, inside ? -0.05+Math.random()*0.15 : 0.22+Math.random()*0.15, Math.sin(a)*rad);
+  stone.rotation.y = Math.random()*Math.PI*2;
+  scene.add(stone);
+}
+
+/* ---------- lily pads (+ a flower) ---------- */
+function padShape(r){
+  const s = new THREE.Shape();
+  s.moveTo(0,0);
+  s.absarc(0,0,r,0.22,Math.PI*2-0.22,false);
+  s.lineTo(0,0);
+  return new THREE.ShapeGeometry(s, 28);
+}
+const padMatA = new THREE.MeshStandardMaterial({color:0x2f6b2f, roughness:0.8, side:THREE.DoubleSide});
+const padMatB = new THREE.MeshStandardMaterial({color:0x3d7d33, roughness:0.8, side:THREE.DoubleSide});
+const pads = [];
+for(let k=0;k<7;k++){
+  const a = (k/7)*Math.PI*2 + Math.random()*0.8;
+  const rr = 3.5 + Math.random()*(POND_R-5.5);
+  const grp = new THREE.Group();
+  grp.position.set(Math.cos(a)*rr, 0.03, Math.sin(a)*rr);
+  const r = 0.6 + Math.random()*0.55;
+  const pad = new THREE.Mesh(padShape(r), k%2 ? padMatA : padMatB);
+  pad.rotation.x = -Math.PI/2;
+  pad.rotation.z = Math.random()*Math.PI*2;
+  grp.add(pad);
+  if(k===1){
+    const flower = new THREE.Group();
+    const petalMat = new THREE.MeshStandardMaterial({color:0xe88fb4, roughness:0.6});
+    for(let i=0;i<9;i++){
+      const pet = new THREE.Mesh(new THREE.SphereGeometry(0.12,8,6), petalMat);
+      pet.scale.set(1,0.45,0.55);
+      const pa = i/9*Math.PI*2;
+      pet.position.set(Math.cos(pa)*0.13, 0.05, Math.sin(pa)*0.13);
+      pet.rotation.y = -pa; pet.rotation.z = 0.5;
+      flower.add(pet);
+    }
+    const heart = new THREE.Mesh(new THREE.SphereGeometry(0.07,8,6),
+      new THREE.MeshStandardMaterial({color:0xf2d34c, roughness:0.6}));
+    heart.position.y = 0.08; heart.scale.y = 0.6;
+    flower.add(heart);
+    flower.position.y = 0.02;
+    grp.add(flower);
+  }
+  grp.userData = {ph: Math.random()*10, spin:(Math.random()-0.5)*0.05};
+  scene.add(grp);
+  pads.push(grp);
+}
+function updatePads(t,dt){
+  for(const g of pads){
+    g.position.y = 0.03 + 0.015*Math.sin(t*0.7 + g.userData.ph);
+    g.rotation.y += g.userData.spin*dt;
+  }
+}
+
+/* ---------- koi ---------- */
+function hash2(i,j,s){
+  const n = Math.sin(i*127.1 + j*311.7 + s*74.7)*43758.5453;
+  return n - Math.floor(n);
+}
+function noise2(x,y,s){
+  const xi=Math.floor(x), yi=Math.floor(y), xf=x-xi, yf=y-yi;
+  const u=xf*xf*(3-2*xf), v=yf*yf*(3-2*yf);
+  const a=hash2(xi,yi,s), b=hash2(xi+1,yi,s), c=hash2(xi,yi+1,s), d=hash2(xi+1,yi+1,s);
+  return a+(b-a)*u+(c-a)*v+(a-b-c+d)*u*v;
+}
+function angDiff(a,b){
+  let d=a-b;
+  while(d>Math.PI)d-=Math.PI*2;
+  while(d<-Math.PI)d+=Math.PI*2;
+  return d;
+}
+function prof(u){
+  const s = Math.sin(Math.PI*(0.08+0.9*u));
+  const taper = u>0.82 ? (1 - (u-0.82)/0.18*0.55) : 1;
+  return Math.pow(Math.max(s,0),0.75)*taper;
+}
+
+const SEG=18, RAD=8, LBASE=2.4, MAXR=0.30;
+const vCount = SEG*RAD + 9;
+const fishes = [];
+const koiMat = new THREE.MeshStandardMaterial({vertexColors:true, roughness:0.55, side:THREE.DoubleSide});
+
+for(let f=0;f<7;f++){
+  const scale = 0.8 + Math.random()*0.5;
+  const seed  = Math.random()*100;
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(vCount*3);
+  const col = new Float32Array(vCount*3);
+  const idx = [];
+  for(let i=0;i<SEG-1;i++)for(let j=0;j<RAD;j++){
+    const a=i*RAD+j, b=i*RAD+(j+1)%RAD, c=(i+1)*RAD+j, d=(i+1)*RAD+(j+1)%RAD;
+    idx.push(a,c,b,b,c,d);
+  }
+  const NOSE=SEG*RAD;
+  for(let j=0;j<RAD;j++) idx.push(NOSE,(j+1)%RAD,j);
+  const T1=NOSE+1, T2=NOSE+2, T3=NOSE+3, lastC=(SEG-1)*RAD;
+  idx.push(lastC,T1,T2, lastC,T2,T3);
+  const P1=NOSE+4, P2=NOSE+7;
+  idx.push(P1,P1+1,P1+2, P2,P2+1,P2+2);
+  geo.setIndex(idx);
+
+  const orange=new THREE.Color(0.93,0.42,0.10);
+  const white=new THREE.Color(0.96,0.95,0.90);
+  const black=new THREE.Color(0.07,0.07,0.08);
+  const cT=new THREE.Color();
+  function setColor(vi, u, ang){
+    cT.copy(orange);
+    const belly = THREE.MathUtils.smoothstep(-Math.sin(ang), 0.1, 0.75);
+    cT.lerp(white, belly*0.8);
+    if(noise2(u*3.0 + seed*13.7 + Math.cos(ang)*0.9, Math.sin(ang)*0.9, seed) > 0.63)
+      cT.lerp(white, 0.9);
+    if(noise2(u*2.6 + seed*5.3 + Math.cos(ang)*0.7 + 9.2, Math.sin(ang)*0.7 + 4.4, seed) > 0.68)
+      cT.lerp(black, 0.95);
+    col[vi*3]=cT.r; col[vi*3+1]=cT.g; col[vi*3+2]=cT.b;
+  }
+  for(let i=0;i<SEG;i++)for(let j=0;j<RAD;j++) setColor(i*RAD+j, i/(SEG-1), j/RAD*Math.PI*2);
+  setColor(NOSE, 0, 0);
+  cT.copy(orange).lerp(white,0.55);
+  for(const vi of [T1,T2,T3,P1,P1+1,P1+2,P2,P2+1,P2+2]){
+    col[vi*3]=cT.r; col[vi*3+1]=cT.g; col[vi*3+2]=cT.b;
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(pos,3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col,3));
+
+  const mesh = new THREE.Mesh(geo, koiMat);
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+
+  const ia = Math.random()*Math.PI*2;
+  fishes.push({
+    mesh, geo, scale, seed,
+    x: Math.cos(ia)*(3+Math.random()*6),
+    z: Math.sin(ia)*(3+Math.random()*6),
+    a: Math.random()*Math.PI*2,
+    speed: 0.9 + Math.random()*0.7,
+    phase: Math.random()*10,
+    ph2: Math.random()*10,
+    depth: -0.25 - Math.random()*0.25,
+    tx:0, tz:0, centers:[], dirs:[], radii:[]
+  });
+  const ta = Math.random()*Math.PI*2;
+  fishes[f].tx = Math.cos(ta)*Math.random()*POND_R*0.7;
+  fishes[f].tz = Math.sin(ta)*Math.random()*POND_R*0.7;
+}
+
+function updateFish(t, dt){
+  for(let fi=0; fi<fishes.length; fi++){
+    const fo = fishes[fi];
+
+    /* steering */
+    let desired = Math.atan2(fo.tz-fo.z, fo.tx-fo.x) + Math.sin(t*0.6+fo.ph2)*0.5;
+    let da = angDiff(desired, fo.a);
+    for(let gi=0; gi<fishes.length; gi++){
+      if(gi===fi) continue;
+      const go = fishes[gi];
+      const dx=fo.x-go.x, dz=fo.z-go.z, d2=dx*dx+dz*dz;
+      if(d2 < 3.2*3.2){
+        const d=Math.sqrt(d2)||0.001;
+        da += angDiff(Math.atan2(dz,dx), fo.a)*((3.2-d)/3.2)*2.0;
+      }
+    }
+    const rad = Math.hypot(fo.x, fo.z);
+    if(rad > POND_R-2.3) da += angDiff(Math.atan2(-fo.z,-fo.x), fo.a)*2.4;
+    const maxTurn = 1.8*dt;
+    fo.a += Math.max(-maxTurn*2, Math.min(maxTurn*2, da));
+    fo.x += Math.cos(fo.a)*fo.speed*dt;
+    fo.z += Math.sin(fo.a)*fo.speed*dt;
+    if(Math.hypot(fo.tx-fo.x, fo.tz-fo.z) < 1.5){
+      const na = Math.random()*Math.PI*2, nr = Math.random()*POND_R*0.72;
+      fo.tx = Math.cos(na)*nr; fo.tz = Math.sin(na)*nr;
+    }
+
+    /* body */
+    const wp = t*(5+fo.speed*2) + fo.phase;
+    const L = LBASE*fo.scale, ds = L/(SEG-1), maxR = MAXR*fo.scale;
+    const fy = fo.depth + Math.sin(t*0.8+fo.phase)*0.04;
+    let px = fo.x, pz = fo.z;
+    const centers = fo.centers, dirs = fo.dirs, radii = fo.radii;
+    centers.length = 0; dirs.length = 0; radii.length = 0;
+
+    const pos = fo.geo.attributes.position.array;
+    for(let i=0;i<SEG;i++){
+      const u = i/(SEG-1);
+      const dir = fo.a + 0.5*u*Math.sin(u*8 - wp);
+      centers.push(px, pz); dirs.push(dir);
+      const r = maxR*prof(u);
+      radii.push(r);
+      const latX = -Math.sin(dir), latZ = Math.cos(dir);
+      for(let j=0;j<RAD;j++){
+        const ang = j/RAD*Math.PI*2;
+        const ca = Math.cos(ang)*r, sa = Math.sin(ang)*r*0.95;
+        const vi = (i*RAD+j)*3;
+        pos[vi]   = px + latX*ca;
+        pos[vi+1] = fy + sa;
+        pos[vi+2] = pz + latZ*ca;
+      }
+      px += Math.cos(dir)*ds;
+      pz += Math.sin(dir)*ds;
+    }
+
+    /* nose */
+    const d0 = dirs[0];
+    pos[SEG*RAD*3]   = centers[0] + Math.cos(d0)*0.30*fo.scale;
+    pos[SEG*RAD*3+1] = fy;
+    pos[SEG*RAD*3+2] = centers[1] + Math.sin(d0)*0.30*fo.scale;
+
+    /* tail fin */
+    const li = SEG-1;
+    const cLx=centers[li*2], cLz=centers[li*2+1], dL=dirs[li];
+    const fLx=Math.cos(dL), fLz=Math.sin(dL), nLx=-Math.sin(dL), nLz=Math.cos(dL);
+    const S = fo.scale;
+    let vi=(SEG*RAD+1)*3;
+    pos[vi]=cLx+fLx*0.36*S+nLx*0.28*S; pos[vi+1]=fy; pos[vi+2]=cLz+fLz*0.36*S+nLz*0.28*S;
+    vi=(SEG*RAD+2)*3;
+    pos[vi]=cLx+fLx*0.12*S;            pos[vi+1]=fy; pos[vi+2]=cLz+fLz*0.12*S;
+    vi=(SEG*RAD+3)*3;
+    pos[vi]=cLx+fLx*0.36*S-nLx*0.28*S; pos[vi+1]=fy; pos[vi+2]=cLz+fLz*0.36*S-nLz*0.28*S;
+
+    /* pectoral fins at station 3 */
+    const pi2 = 3;
+    const cx=centers[pi2*2], cz=centers[pi2*2+1], dp=dirs[pi2], rr=radii[pi2];
+    const fpx=Math.cos(dp), fpz=Math.sin(dp), npx=-Math.sin(dp), npz=Math.cos(dp);
+    for(let s=0;s<2;s++){
+      const sgn = s? 1 : -1;
+      const bx=cx+npx*sgn*rr*0.85, bz=cz+npz*sgn*rr*0.85;
+      const flap = Math.sin(wp*0.9 + s*Math.PI)*0.08*S;
+      let v=(SEG*RAD+4+s*3)*3;
+      pos[v]=bx;             pos[v+1]=fy-0.05*S; pos[v+2]=bz;
+      pos[v+3]=bx+npx*sgn*0.30*S - fpx*0.20*S;
+      pos[v+4]=fy-0.10*S+flap;
+      pos[v+5]=bz+npz*sgn*0.30*S - fpz*0.20*S;
+      pos[v+6]=bx - fpx*0.18*S; pos[v+7]=fy-0.07*S; pos[v+8]=bz - fpz*0.18*S;
+    }
+
+    fo.geo.attributes.position.needsUpdate = true;
+    fo.geo.computeVertexNormals();
+
+    if(Math.random() < dt*0.15) spawnRipple(fo.x, fo.z);
+  }
+}
+
+/* ---------- animate ---------- */
+const clock = new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  waterMat.uniforms.uT.value = t;
+  bottomMat.uniforms.uT.value = t;
+
+  updateFish(t, dt);
+  updatePads(t, dt);
+  updateRipples(dt);
+
+  const camA = t*0.07;
+  const camR = 19 + Math.sin(t*0.05)*2;
+  const camH = 12.5 + Math.sin(t*0.11)*1.5;
+  camera.position.set(Math.cos(camA)*camR, camH, Math.sin(camA)*camR);
+  camera.lookAt(Math.sin(t*0.043)*1.2, -0.4, Math.cos(t*0.037)*1.2);
+
+  renderer.render(scene, camera);
+}
+animate();
+
+addEventListener('resize', ()=>{
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

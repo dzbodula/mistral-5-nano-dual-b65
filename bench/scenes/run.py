@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Asks a model for three.js scenes and keeps exactly what it answers.
 
-    python3 run.py --name mistral --url http://127.0.0.1:8000 --model mistral-5-nano --round 1 --out ../../scenes
+    python3 run.py --name mistral --url http://127.0.0.1:8000 --model mistral-5-nano --round 1 --out ../../docs/scenes
 
 One request per scene, the same words for every model (prompts.json), with no system prompt, no sampling settings and no reasoning effort: each server
-uses its own defaults. The one exception is in settings.json: B-Line, Qwen's server, ends any thinking after 8,192 tokens unless a request says otherwise. No second attempt, no repair and no hint. The page is cut out of the answer and saved unchanged as OUT/<scene>/<name>-<round>.html;
-one line per request (time, tokens, how it ended) goes to OUT/runs.jsonl. Standard library only.
+uses its own defaults. The one exception is in settings.json: B-Line, Qwen's server, ends any thinking after 8,192 tokens unless a request says otherwise.
+No second attempt, no repair and no hint. The page is cut out of the answer and saved unchanged as OUT/<scene>/<name>-<round>.html; one line per request (time, tokens, how it ended) goes to OUT/runs.jsonl. Standard library only.
 """
 
 import argparse

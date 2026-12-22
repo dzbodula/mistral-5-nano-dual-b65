@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Koi Pond</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #061a1a; }
+  canvas { display: block; }
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- constants ----------
+const POND_RADIUS = 12.0;
+const WATER_RADIUS = POND_RADIUS;
+const KOI_COUNT = 7;
+
+// ---------- renderer ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+// ---------- scene / camera ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x061a1a);
+scene.fog = new THREE.FogExp2(0x061a1a, 0.006);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 200);
+
+// ---------- lights ----------
+const hemi = new THREE.HemisphereLight(0xbfe8ff, 0x1a3a2a, 1.1);
+scene.add(hemi);
+
+const dir = new THREE.DirectionalLight(0xfff4e0, 2.0);
+dir.position.set(10, 20, 8);
+scene.add(dir);
+
+const fill = new THREE.DirectionalLight(0x88ccff, 0.6);
+fill.position.set(-12, 10, -10);
+scene.add(fill);
+
+// ---------- shared koi materials ----------
+const koiBodyMaterial = new THREE.MeshStandardMaterial({
+  vertexColors: true,
+  roughness: 0.35,
+  metalness: 0.0
+});
+const finMaterial = new THREE.MeshStandardMaterial({
+  color: 0xffc0a0,
+  transparent: true,
+  opacity: 0.7,
+  side: THREE.DoubleSide,
+  roughness: 0.5,
+  metalness: 0.0,
+  depthWrite: false
+});
+const eyeMaterial = new THREE.MeshStandardMaterial({
+  color: 0x111111,
+  roughness: 0.2,
+  metalness: 0.0
+});
+const eyeGeometry = new THREE.SphereGeometry(0.055, 8, 8);
+
+// ---------- pond bottom ----------
+const bottomUniforms = { uTime: { value: 0 } };
+const bottomMaterial = new THREE.ShaderMaterial({
+  uniforms: bottomUniforms,
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    varying vec2 vUv;
+    float caustic(vec2 uv, float time) {
+      vec2 p = mod(uv * 6.28318, 6.28318) - 250.0;
+      vec2 i = p;
+      float c = 1.0;
+      float inten = 0.005;
+      for (int n = 0; n < 5; n++) {
+        float t = time * (1.0 - (3.5 / float(n + 1)));
+        i = p + vec2(cos(t - i.x) + sin(t + i.y), sin(t - i.y) + cos(t + i.x));
+        c += 1.0 / length(vec2(p.x / (sin(i.x + t) / inten), p.y / (cos(i.y + t) / inten)));
+      }
+      c /= 5.0;
+      c = 1.17 - pow(c, 1.4);
+      return pow(abs(c), 8.0);
+    }
+    void main() {
+      vec2 uv = vUv * 8.0;
+      float c = caustic(uv, uTime * 0.6);
+      c = min(c, 1.5);
+      vec3 base = vec3(0.035, 0.08, 0.07);
+      vec3 light = vec3(0.55, 0.8, 0.65);
+      vec3 col = base + light * c * 0.7;
+      float n = sin(vUv.x * 50.0 + uTime * 0.1) * sin(vUv.y * 40.0 - uTime * 0.13);
+      col += vec3(0.02, 0.03, 0.025) * n;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+const bottom = new THREE.Mesh(new THREE.CircleGeometry(WATER_RADIUS, 64), bottomMaterial);
+bottom.rotation.x = -Math.PI / 2;
+bottom.position.y = -1.8;
+scene.add(bottom);
+
+// ---------- pond wall ----------
+const wallMaterial = new THREE.MeshStandardMaterial({
+  color: 0x2b2a22,
+  roughness: 1.0,
+  side: THREE.DoubleSide
+});
+const wall = new THREE.Mesh(
+  new THREE.CylinderGeometry(POND_RADIUS, POND_RADIUS, 1.8, 64, 1, true),
+  wallMaterial
+);
+wall.position.y = -0.9;
+scene.add(wall);
+
+// ---------- water surface ----------
+const waterUniforms = { uTime: { value: 0 } };
+const waterMaterial = new THREE.ShaderMaterial({
+  uniforms: waterUniforms,
+  transparent: true,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    varying vec2 vUv;
+    void main() {
+      vec2 p = vUv * 20.0;
+      float r1 = sin(p.x * 1.7 + uTime * 1.2) * cos(p.y * 1.3 - uTime * 0.9);
+      float r2 = sin((p.x + p.y) * 2.3 + uTime * 1.7) * 0.5;
+      float ripple = r1 + r2;
+      float highlight = smoothstep(0.6, 1.0, ripple);
+      vec3 col = mix(vec3(0.08, 0.25, 0.35), vec3(0.6, 0.9, 1.0), highlight * 0.8);
+      float alpha = 0.10 + highlight * 0.18;
+      gl_FragColor = vec4(col, alpha);
+    }
+  `
+});
+const water = new THREE.Mesh(new THREE.CircleGeometry(WATER_RADIUS, 64), waterMaterial);
+water.rotation.x = -Math.PI / 2;
+water.position.y = 0.0;
+scene.add(water);
+
+// ---------- outside ground ring ----------
+const groundMaterial = new THREE.MeshStandardMaterial({
+  color: 0x2e2b22,
+  roughness: 1.0
+});
+const ground = new THREE.Mesh(new THREE.RingGeometry(POND_RADIUS, 30, 64), groundMaterial);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.05;
+scene.add(ground);
+
+// ---------- stones along edge ----------
+const stoneGeometries = [
+  new THREE.DodecahedronGeometry(1, 0),
+  new THREE.IcosahedronGeometry(1, 0)
+];
+const stoneColors = [0x6b6b5f, 0x7a7466, 0x55554a, 0x8a8272, 0x4a4a40, 0x5e5a4e];
+const stoneMaterials = stoneColors.map(color => new THREE.MeshStandardMaterial({
+  color,
+  roughness: 1.0,
+  flatShading: true
+}));
+
+for (let i = 0; i < 80; i++) {
+  const angle = (i / 80) * Math.PI * 2 + (Math.random() - 0.5) * 0.08;
+  const radius = POND_RADIUS + 0.2 + Math.random() * 1.8;
+  const sx = 0.3 + Math.random() * 0.8;
+  const sy = 0.2 + Math.random() * 0.55;
+  const sz = 0.3 + Math.random() * 0.8;
+  const geo = stoneGeometries[i % stoneGeometries.length];
+  const mat = stoneMaterials[i % stoneMaterials.length];
+  const stone = new THREE.Mesh(geo, mat);
+  stone.position.set(
+    Math.cos(angle) * radius,
+    sy * 0.8 - 0.1 + Math.random() * 0.1,
+    Math.sin(angle) * radius
+  );
+  stone.scale.set(sx, sy, sz);
+  stone.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+  scene.add(stone);
+}
+
+// ---------- lily pads ----------
+function createLilyPad(radius, notchAngle) {
+  const geo = new THREE.CircleGeometry(radius, 32, notchAngle * 0.5, Math.PI * 2 - notchAngle);
+  const mat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color().setHSL(0.32 + Math.random() * 0.04, 0.55, 0.28 + Math.random() * 0.08),
+    roughness: 0.7,
+    side: THREE.DoubleSide
+  });
+  const pad = new THREE.Mesh(geo, mat);
+  pad.rotation.x = -Math.PI / 2;
+  const group = new THREE.Group();
+  group.add(pad);
+  group.rotation.y = Math.random() * Math.PI * 2;
+  group.position.y = 0.035;
+  return group;
+}
+
+for (let i = 0; i < 14; i++) {
+  const angle = Math.random() * Math.PI * 2;
+  const radius = 2.0 + Math.random() * (POND_RADIUS - 5.0);
+  const padRadius = 0.5 + Math.random() * 1.0;
+  const pad = createLilyPad(padRadius, 0.35 + Math.random() * 0.25);
+  pad.position.x = Math.cos(angle) * radius;
+  pad.position.z = Math.sin(angle) * radius;
+  scene.add(pad);
+}
+
+// ---------- ripple rings ----------
+const rippleData = [];
+for (let i = 0; i < 14; i++) {
+  const geo = new THREE.RingGeometry(0.8, 1.0, 32);
+  const mat = new THREE.MeshBasicMaterial({
+    color: 0x88ccff,
+    transparent: true,
+    opacity: 0.0,
+    side: THREE.DoubleSide,
+    depthWrite: false
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.rotation.x = -Math.PI / 2;
+  mesh.position.y = 0.02;
+  const angle = Math.random() * Math.PI * 2;
+  const radius = Math.random() * 9.5;
+  mesh.position.x = Math.cos(angle) * radius;
+  mesh.position.z = Math.sin(angle) * radius;
+  scene.add(mesh);
+  rippleData.push({
+    mesh,
+    mat,
+    offset: Math.random(),
+    speed: 0.12 + Math.random() * 0.12
+  });
+}
+
+// ---------- koi geometry helpers ----------
+function createTailFinGeometry() {
+  const geo = new THREE.BufferGeometry();
+  const verts = new Float32Array([
+    0, 0, 0,
+    -0.55, 0.38, 0,
+    -0.8, 0.0, 0,
+    0, 0, 0,
+    -0.8, 0.0, 0,
+    -0.55, -0.38, 0
+  ]);
+  geo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createPectoralFinGeometry() {
+  const geo = new THREE.BufferGeometry();
+  const verts = new Float32Array([
+    0, 0, 0,
+    -0.35, 0, 0.25,
+    0.1, 0, 0.5
+  ]);
+  geo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createDorsalFinGeometry() {
+  const geo = new THREE.BufferGeometry();
+  const verts = new Float32Array([
+    -0.5, 0, 0,
+    0.4, 0, 0,
+    0.1, 0.28, 0
+  ]);
+  geo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const tailFinGeometry = createTailFinGeometry();
+const pectoralFinGeometry = createPectoralFinGeometry();
+const dorsalFinGeometry = createDorsalFinGeometry();
+
+// ---------- koi body geometry ----------
+function createKoiBodyGeometry(seed, size) {
+  const geometry = new THREE.SphereGeometry(1, 32, 24);
+  const pos = geometry.attributes.position;
+  const L = 2.2;
+  const H = 0.55;
+  const W = 0.75;
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i) * L * 0.5;
+    const y = pos.getY(i) * H * 0.5;
+    const z = pos.getZ(i) * W * 0.5;
+    pos.setXYZ(i, x, y, z);
+  }
+
+  const patchColors = [
+    0xff6a00,
+    0xff7a10,
+    0x1a1a1a,
+    0xff5500,
+    0x141414,
+    0xff6a00
+  ];
+  const patches = [];
+  for (let p = 0; p < patchColors.length; p++) {
+    let u = Math.random() * 2 - 1;
+    if (u < -0.5) u = -u;
+    const theta = Math.random() * Math.PI * 2;
+    const r = Math.sqrt(1 - u * u);
+    const sx = r * Math.cos(theta);
+    const sy = u;
+    const sz = r * Math.sin(theta);
+    const cx = sx * L * 0.5 * 0.85;
+    const cy = sy * H * 0.5 * 0.85;
+    const cz = sz * W * 0.5 * 0.85;
+    const radius = 0.16 + Math.random() * 0.22;
+    patches.push({
+      x: cx,
+      y: cy,
+      z: cz,
+      r: radius,
+      color: new THREE.Color(patchColors[p])
+    });
+  }
+
+  const white = new THREE.Color(0xf5efe0);
+  const colors = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    let c = white;
+    let bestD = Infinity;
+    for (const p of patches) {
+      const dx = x - p.x;
+      const dy = y - p.y;
+      const dz = z - p.z;
+      const d = dx * dx + dy * dy + dz * dz;
+      if (d < p.r * p.r && d < bestD) {
+        bestD = d;
+        c = p.color;
+      }
+    }
+    colors[i * 3] = c.r;
+    colors[i * 3 + 1] = c.g;
+    colors[i * 3 + 2] = c.b;
+  }
+
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geometry.computeVertexNormals();
+
+  const basePositions = new Float32Array(pos.array);
+  return { geometry, basePositions, length: L, height: H, width: W };
+}
+
+// ---------- create a koi ----------
+function createKoi(seed, size) {
+  const group = new THREE.Group();
+  group.scale.setScalar(size);
+
+  const { geometry, basePositions, length, height, width } = createKoiBodyGeometry(seed, size);
+  const body = new THREE.Mesh(geometry, koiBodyMaterial);
+  body.frustumCulled = false;
+  group.add(body);
+
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(-length * 0.5, 0, 0);
+  const tailFin = new THREE.Mesh(tailFinGeometry, finMaterial);
+  tailPivot.add(tailFin);
+  group.add(tailPivot);
+
+  const eyeL = new THREE.Mesh(eyeGeometry, eyeMaterial);
+  eyeL.position.set(length * 0.35, height * 0.12, -width * 0.38);
+  const eyeR = new THREE.Mesh(eyeGeometry, eyeMaterial);
+  eyeR.position.set(length * 0.35, height * 0.12, width * 0.38);
+  group.add(eyeL, eyeR);
+
+  const pecR = new THREE.Mesh(pectoralFinGeometry, finMaterial);
+  pecR.position.set(length * 0.25, -height * 0.1, width * 0.35);
+  const pecL = new THREE.Mesh(pectoralFinGeometry, finMaterial);
+  pecL.position.set(length * 0.25, -height * 0.1, -width * 0.35);
+  pecL.scale.z = -1;
+  group.add(pecR, pecL);
+
+  const dorsal = new THREE.Mesh(dorsalFinGeometry, finMaterial);
+  dorsal.position.set(0, height * 0.45, 0);
+  group.add(dorsal);
+
+  const koi = {
+    group,
+    body,
+    geometry,
+    basePositions,
+    length,
+    height,
+    width,
+    tailPivot,
+    pecL,
+    pecR,
+    dorsal,
+    phase: Math.random() * Math.PI * 2,
+    heading: Math.random() * Math.PI * 2,
+    pos: new THREE.Vector2((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8),
+    speed: 1.0 + Math.random() * 0.8,
+    turnSpeed: 1.5 + Math.random() * 0.8,
+    size,
+    seed
+  };
+
+  group.position.set(koi.pos.x, -0.7, koi.pos.y);
+  group.rotation.y = koi.heading;
+
+  return koi;
+}
+
+// ---------- create koi ----------
+const koiList = [];
+for (let i = 0; i < KOI_COUNT; i++) {
+  const size = 0.9 + Math.random() * 0.4;
+  const koi = createKoi(i + 1, size);
+  const a = (i / KOI_COUNT) * Math.PI * 2 + Math.random() * 0.4;
+  const r = 3.0 + Math.random() * 5.0;
+  koi.pos.set(Math.cos(a) * r, Math.sin(a) * r);
+  koi.heading = -a - Math.PI * 0.5 + (Math.random() - 0.5) * 0.8;
+  koi.group.position.set(koi.pos.x, -0.7, koi.pos.y);
+  koi.group.rotation.y = koi.heading;
+  koiList.push(koi);
+  scene.add(koi.group);
+}
+
+// ---------- update koi ----------
+function updateKoi(koi, dt, time) {
+  const wanderAngle = Math.sin(time * 0.7 + koi.seed * 13.0) * 0.5;
+  let dirX = Math.cos(koi.heading + wanderAngle);
+  let dirZ = -Math.sin(koi.heading + wanderAngle);
+
+  for (const other of koiList) {
+    if (other === koi) continue;
+    const dx = koi.pos.x - other.pos.x;
+    const dz = koi.pos.y - other.pos.y;
+    const dist = Math.hypot(dx, dz);
+    const avoidDist = (koi.size + other.size) * 1.8;
+    if (dist < avoidDist && dist > 0.001) {
+      const strength = (1 - dist / avoidDist) * 3.0;
+      dirX += (dx / dist) * strength;
+      dirZ += (dz / dist) * strength;
+    }
+  }
+
+  const distFromCenter = Math.hypot(koi.pos.x, koi.pos.y);
+  const edgeRadius = POND_RADIUS - 3.0;
+  if (distFromCenter > edgeRadius) {
+    const strength = (distFromCenter - edgeRadius) * 1.5;
+    dirX += (-koi.pos.x / distFromCenter) * strength;
+    dirZ += (-koi.pos.y / distFromCenter) * strength;
+  }
+
+  const desiredHeading = Math.atan2(-dirZ, dirX);
+  let diff = desiredHeading - koi.heading;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+
+  const turn = Math.max(-koi.turnSpeed * dt, Math.min(koi.turnSpeed * dt, diff));
+  koi.heading += turn;
+
+  koi.speed = 1.0 + Math.sin(time * 0.5 + koi.seed * 5.0) * 0.35;
+
+  const moveX = Math.cos(koi.heading);
+  const moveZ = -Math.sin(koi.heading);
+  koi.pos.x += moveX * koi.speed * dt;
+  koi.pos.y += moveZ * koi.speed * dt;
+
+  const dist = Math.hypot(koi.pos.x, koi.pos.y);
+  const maxR = POND_RADIUS - 2.5;
+  if (dist > maxR) {
+    koi.pos.x *= maxR / dist;
+    koi.pos.y *= maxR / dist;
+  }
+
+  koi.group.position.set(koi.pos.x, -0.7, koi.pos.y);
+  koi.group.rotation.y = koi.heading;
+
+  koi.phase += dt * (5.0 + koi.speed * 2.0);
+  const amp = 0.13;
+  const waveFreq = 5.0;
+  const positions = koi.geometry.attributes.position.array;
+  const base = koi.basePositions;
+  for (let i = 0; i < positions.length; i += 3) {
+    const bx = base[i];
+    const by = base[i + 1];
+    const bz = base[i + 2];
+    const t = (bx + koi.length * 0.5) / koi.length;
+    const bendWeight = Math.pow(1 - t, 1.5);
+    const wave = Math.sin(t * waveFreq - koi.phase) * amp * bendWeight;
+    const yWave = Math.sin(t * waveFreq - koi.phase + 1.0) * amp * 0.15 * bendWeight;
+    positions[i] = bx;
+    positions[i + 1] = by + yWave;
+    positions[i + 2] = bz + wave;
+  }
+  koi.geometry.attributes.position.needsUpdate = true;
+  koi.geometry.computeVertexNormals();
+
+  const tailT = 0;
+  const tailWeight = Math.pow(1 - tailT, 1.5);
+  const tailWave = Math.sin(tailT * waveFreq - koi.phase) * amp * tailWeight;
+  koi.tailPivot.position.z = tailWave;
+  koi.tailPivot.rotation.y = Math.sin(tailT * waveFreq - koi.phase) * 0.3;
+
+  const pecSwing = Math.sin(koi.phase * 1.3) * 0.3;
+  koi.pecL.rotation.y = pecSwing;
+  koi.pecR.rotation.y = -pecSwing;
+
+  koi.dorsal.rotation.z = Math.sin(koi.phase * 0.8) * 0.1;
+}
+
+// ---------- update ripples ----------
+function updateRipples(time) {
+  for (const r of rippleData) {
+    const p = ((time * r.speed + r.offset) % 1);
+    const scale = 0.2 + p * 3.0;
+    r.mesh.scale.setScalar(scale);
+    r.mat.opacity = (1 - p) * 0.18;
+  }
+}
+
+// ---------- resize ----------
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ---------- animation ----------
+const clock = new THREE.Clock();
+
+function animate() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const time = clock.elapsedTime;
+
+  bottomUniforms.uTime.value = time;
+  waterUniforms.uTime.value = time;
+
+  for (const koi of koiList) {
+    updateKoi(koi, dt, time);
+  }
+
+  updateRipples(time);
+
+  const camAngle = time * 0.045;
+  const camRadius = 22.0 + Math.sin(time * 0.07) * 1.5;
+  const camHeight = 18.0 + Math.sin(time * 0.05) * 1.5;
+  camera.position.set(
+    Math.cos(camAngle) * camRadius,
+    camHeight,
+    Math.sin(camAngle) * camRadius
+  );
+  camera.lookAt(0, -0.6, 0);
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+
+animate();
+</script>
+</body>
+</html>

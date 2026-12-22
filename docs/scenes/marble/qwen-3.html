@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wooden Marble Run</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b0e14}
+  canvas{display:block}
+</style>
+</head>
+<body>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+import {RoundedBoxGeometry} from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+const clamp=THREE.MathUtils.clamp, V3=(x,y,z)=>new THREE.Vector3(x,y,z), WU=V3(0,1,0);
+const rnd=(a,b)=>a+Math.random()*(b-a);
+
+/* ================= renderer / scene ================= */
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.toneMappingExposure=1.12;
+document.body.appendChild(renderer.domElement);
+const MAXA=renderer.capabilities.getMaxAnisotropy();
+
+const scene=new THREE.Scene();
+scene.fog=new THREE.Fog(0x11151d,30,90);
+const camera=new THREE.PerspectiveCamera(46,innerWidth/innerHeight,0.1,260);
+const camTgt=new THREE.Vector3(-0.35,1.55,-0.1);
+
+const pmrem=new THREE.PMREMGenerator(renderer);
+scene.environment=pmrem.fromScene(new RoomEnvironment(),0.05).texture;
+scene.environmentIntensity=0.55;
+
+function gradientTexture(){
+  const c=document.createElement('canvas'); c.width=8; c.height=256;
+  const g=c.getContext('2d'), gr=g.createLinearGradient(0,0,0,256);
+  gr.addColorStop(0,'#354464'); gr.addColorStop(.42,'#1e2636');
+  gr.addColorStop(.67,'#141924'); gr.addColorStop(1,'#07090d');
+  g.fillStyle=gr; g.fillRect(0,0,8,256);
+  const t=new THREE.CanvasTexture(c); t.colorSpace=THREE.SRGBColorSpace; return t;
+}
+const sky=new THREE.Mesh(new THREE.SphereGeometry(100,32,20),
+  new THREE.MeshBasicMaterial({map:gradientTexture(),side:THREE.BackSide,fog:false,depthWrite:false}));
+scene.add(sky);
+
+scene.add(new THREE.HemisphereLight(0xbcd2ff,0x3a2a1a,0.5));
+const key=new THREE.DirectionalLight(0xffe7c4,2.5);
+key.position.set(10,16,8); key.castShadow=true;
+key.shadow.mapSize.set(2048,2048);
+const shc=key.shadow.camera; shc.left=-10; shc.right=10; shc.top=10; shc.bottom=-10; shc.near=2; shc.far=50;
+key.shadow.bias=-0.0004; key.shadow.normalBias=0.03; scene.add(key);
+const fill=new THREE.DirectionalLight(0x86aaff,0.5); fill.position.set(-9,5,-10); scene.add(fill);
+
+/* ================= procedural textures ================= */
+function woodTex(base,dark,light,knots){
+  const S=512,c=document.createElement('canvas'); c.width=c.height=S; const g=c.getContext('2d');
+  g.fillStyle=base; g.fillRect(0,0,S,S);
+  for(let i=0;i<38;i++){
+    g.globalAlpha=rnd(.04,.10); g.fillStyle=Math.random()<.5?dark:light;
+    g.beginPath(); g.ellipse(rnd(0,S),rnd(0,S),rnd(40,150),rnd(5,20),rnd(0,3.14),0,6.283); g.fill();
+  }
+  for(let i=0;i<190;i++){
+    const x0=rnd(-.1*S,1.1*S),amp=rnd(1.5,8),f1=rnd(.004,.016),f2=rnd(.02,.06),ph=rnd(0,6.28);
+    g.globalAlpha=rnd(.04,.17); g.strokeStyle=Math.random()<.65?dark:light; g.lineWidth=rnd(.5,2.8);
+    g.beginPath();
+    for(let y=0;y<=S;y+=6){
+      const x=x0+Math.sin(y*f1+ph)*amp+Math.sin(y*f2+ph*1.7)*1.8;
+      y?g.lineTo(x,y):g.moveTo(x,y);
+    }
+    g.stroke();
+  }
+  for(let k=0;k<knots;k++){
+    const kx=rnd(40,S-40),ky=rnd(40,S-40);
+    for(let r=rnd(11,19);r>0;r-=rnd(1.6,2.8)){
+      g.globalAlpha=rnd(.08,.16); g.strokeStyle=dark; g.lineWidth=rnd(.8,2);
+      g.beginPath(); g.ellipse(kx,ky,r*.5,r*1.4,.25,0,6.283); g.stroke();
+    }
+  }
+  g.globalAlpha=1;
+  const t=new THREE.CanvasTexture(c); t.wrapS=t.wrapT=THREE.RepeatWrapping;
+  t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=Math.min(8,MAXA); return t;
+}
+function swirlTex(){
+  const S=256,c=document.createElement('canvas'); c.width=c.height=S; const g=c.getContext('2d');
+  g.fillStyle='#fff'; g.fillRect(0,0,S,S);
+  g.save(); g.translate(S/2,S/2); g.rotate(.7);
+  for(let i=0;i<10;i++){
+    g.globalAlpha=.07+Math.random()*.2; g.fillStyle=(i%3===0)?'#ffffff':'#101010';
+    g.beginPath(); g.ellipse(0,-118+i*28+rnd(-6,6),200,rnd(5,14),0,0,6.283); g.fill();
+  }
+  g.restore(); g.globalAlpha=1;
+  const t=new THREE.CanvasTexture(c); t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=Math.min(8,MAXA); return t;
+}
+const texRail=woodTex('#cf9053','#8b5426','#eebd80',2);
+const texDark=woodTex('#8d5f36','#4d2e17','#b5834f',3);
+const texBase=woodTex('#a26c3c','#5e391c','#cb9c66',5);
+const mRail=new THREE.MeshStandardMaterial({map:texRail,roughness:.5,metalness:0,bumpMap:texRail,bumpScale:.012});
+const mWood=new THREE.MeshStandardMaterial({map:texDark,roughness:.66,bumpMap:texDark,bumpScale:.015});
+const mBase=new THREE.MeshStandardMaterial({map:texBase,roughness:.72,bumpMap:texBase,bumpScale:.02});
+const mBrass=new THREE.MeshStandardMaterial({color:0xc79a3c,roughness:.27,metalness:.95});
+const mIron=new THREE.MeshStandardMaterial({color:0x4b5058,roughness:.38,metalness:.85});
+const mRope=new THREE.MeshStandardMaterial({color:0xc0a878,roughness:.9});
+
+/* ================= the track centre-line ================= */
+const A=1.8, ZS=1.1, HPR=.55;
+const LIFT_X=-4.3, LIFT_Z=-1.1, LIFT_BOT=-3.0, LIFT_TOP=6.42;
+const cp=[];
+function addP(x,y,z){const v=V3(x,y,z),l=cp[cp.length-1]; if(!l||l.distanceToSquared(v)>1e-6)cp.push(v);}
+function addLine(a,b,n){for(let i=1;i<=n;i++){const t=i/n;addP(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t);}}
+
+/* lift-top chute */
+const chuteStart=V3(LIFT_X+.7,6.45,LIFT_Z);
+addP(chuteStart.x,chuteStart.y,chuteStart.z);
+const zig0=V3(-A,5.95,-ZS);
+addLine(chuteStart,zig0,12);
+
+/* zig-zag switchback: straight sloping rails joined by semicircular hairpins */
+const runDrop=[1.05,.30,1.15], hpDrop=[.40,.45];
+let cur=zig0.clone(), zc=-ZS;
+for(let k=0;k<3;k++){
+  const dir=(k%2===0)?1:-1;
+  const xS=dir>0?-A:A, xE=dir>0?A:-A;
+  const yS=cur.y, yE=yS-runDrop[k];
+  for(let i=1;i<=14;i++){const t=i/14; addP(xS+(xE-xS)*t,yS+(yE-yS)*t,zc);}
+  cur.x=xE; cur.y=yE;
+  if(k<2){
+    const zN=zc+ZS, yN=yE-hpDrop[k], side=Math.sign(xE), cz=(zc+zN)/2;
+    for(let i=1;i<=9;i++){
+      const t=i/9, a=-Math.PI/2+Math.PI*t;
+      addP(xE+side*HPR*Math.cos(a), yE+(yN-yE)*t, cz+HPR*Math.sin(a));
+    }
+    zc=zN; cur.y=yN;
+  }
+}
+
+/* curved entry that turns the last run into the spiral */
+const SW_R=1.8, a0=Math.PI/2, a1=0.70;
+for(let i=1;i<=10;i++){
+  const t=i/10, a=a0+(a1-a0)*t;
+  addP(A+SW_R*Math.cos(a), 2.60+(2.28-2.60)*t, ZS-SW_R+SW_R*Math.sin(a));
+}
+
+/* spiral (helix that tightens and steepens as it falls) */
+const pe=cp[cp.length-1];
+const th0=Math.atan2(pe.z,pe.x), R0=Math.hypot(pe.x,pe.z), R1=1.85;
+const SP_TOP=2.28, SP_BOT=-1.95, SP_TURNS=2.0;
+for(let i=1;i<=200;i++){
+  const t=i/200, th=th0-t*2*Math.PI*SP_TURNS, R=R0+(R1-R0)*t;
+  const fall=.62*t+.38*t*t;
+  addP(R*Math.cos(th), SP_TOP+(SP_BOT-SP_TOP)*fall, R*Math.sin(th));
+}
+
+/* run-out to the lift, ending right at the lift platform */
+[[1.93,-2.20,-.58],[1.75,-2.42,-1.5],[1.05,-2.60,-2.35],[-0.15,-2.75,-2.85],
+ [-1.60,-2.88,-2.60],[-3.00,-2.97,-1.75],[-3.90,-3.00,-1.25]]
+ .forEach(p=>addP(p[0],p[1],p[2]));
+addP(LIFT_X,LIFT_BOT,LIFT_Z);
+
+const curve=new THREE.CatmullRomCurve3(cp,false,'centripetal',0.5);
+curve.arcLengthDivisions=4000;
+const SN=1500, SP=curve.getSpacedPoints(SN), L=curve.getLength(), DS=L/SN;
+
+function framesOf(P){
+  const n=P.length,T=[],R=[],U=[];
+  for(let i=0;i<n;i++){
+    const a=P[Math.max(0,i-1)],b=P[Math.min(n-1,i+1)];
+    const t=new THREE.Vector3().subVectors(b,a);
+    if(t.lengthSq()<1e-12)t.set(1,0,0); t.normalize();
+    const r=new THREE.Vector3().crossVectors(t,WU);
+    if(r.lengthSq()<1e-8)r.set(1,0,0); else r.normalize();
+    const u=new THREE.Vector3().crossVectors(r,t).normalize();
+    T.push(t);R.push(r);U.push(u);
+  }
+  return {T,R,U};
+}
+const F=framesOf(SP);
+
+/* ================= wooden trough ================= */
+const PRO=[[-.40,.36],[-.40,-.06],[-.34,-.16],[.34,-.16],[.40,-.06],[.40,.36],
+           [.29,.36],[.29,0],[-.29,0],[-.29,.36]];
+const GI=3, gP=[], gR=[], gU=[];
+for(let i=0;i<SP.length;i+=GI){gP.push(SP[i]);gR.push(F.R[i]);gU.push(F.U[i]);}
+if(gP[gP.length-1]!==SP[SP.length-1]){gP.push(SP[SN]);gR.push(F.R[SN]);gU.push(F.U[SN]);}
+function troughGeo(P,R,U){
+  const n=P.length,m=PRO.length,pos=new Float32Array(n*m*3),uv=new Float32Array(n*m*2),idx=[];
+  for(let i=0;i<n;i++)for(let j=0;j<m;j++){
+    const p=PRO[j],k=i*m+j;
+    pos[k*3  ]=P[i].x+R[i].x*p[0]+U[i].x*p[1];
+    pos[k*3+1]=P[i].y+R[i].y*p[0]+U[i].y*p[1];
+    pos[k*3+2]=P[i].z+R[i].z*p[0]+U[i].z*p[1];
+    uv[k*2]=p[0]*.9+.5; uv[k*2+1]=i*GI*DS*.5;
+  }
+  for(let i=0;i<n-1;i++)for(let j=0;j<m;j++){
+    const j2=(j+1)%m,a=i*m+j,b=i*m+j2,c=(i+1)*m+j2,d=(i+1)*m+j;
+    idx.push(a,b,c,a,c,d);
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  g.setAttribute('uv',new THREE.BufferAttribute(uv,2));
+  g.setIndex(idx); g.computeVertexNormals(); return g;
+}
+const trough=new THREE.Mesh(troughGeo(gP,gR,gU),mRail);
+trough.castShadow=true; trough.receiveShadow=true; scene.add(trough);
+
+/* cross ties */
+const tieStep=Math.max(1,Math.round(.62/DS)), tieIdx=[];
+for(let i=tieStep;i<SP.length-2;i+=tieStep)tieIdx.push(i);
+const ties=new THREE.InstancedMesh(new RoundedBoxGeometry(.92,.10,.20,2,.03),mWood,tieIdx.length);
+const _m4=new THREE.Matrix4();
+tieIdx.forEach((i,k)=>{
+  _m4.makeBasis(F.R[i],F.U[i],F.T[i]);
+  _m4.setPosition(SP[i].x-F.U[i].x*.21,SP[i].y-F.U[i].y*.21,SP[i].z-F.U[i].z*.21);
+  ties.setMatrixAt(k,_m4);
+});
+ties.instanceMatrix.needsUpdate=true; ties.castShadow=true; ties.receiveShadow=true; scene.add(ties);
+
+/* ================= structure ================= */
+const struct=new THREE.Group(); scene.add(struct);
+function bar(a,b,r,mat,seg){
+  const d=new THREE.Vector3().subVectors(b,a),len=d.length();
+  const m=new THREE.Mesh(new THREE.CylinderGeometry(r,r,len,seg||10,1),mat);
+  m.position.copy(a).addScaledVector(d,.5);
+  m.quaternion.setFromUnitVectors(WU,d.normalize());
+  m.castShadow=true; m.receiveShadow=true; struct.add(m); return m;
+}
+const ground=new THREE.Mesh(new THREE.CircleGeometry(34,64),
+  new THREE.MeshStandardMaterial({color:0x1a1f28,roughness:.95}));
+ground.rotation.x=-Math.PI/2; ground.position.y=-3.96; ground.receiveShadow=true; scene.add(ground);
+const base=new THREE.Mesh(new RoundedBoxGeometry(9.8,.5,7.9,3,.08),mBase);
+base.position.set(-.55,-3.70,-.15); base.castShadow=true; base.receiveShadow=true; struct.add(base);
+
+/* central mast + posts + braces */
+const mast=new THREE.Mesh(new THREE.CylinderGeometry(.2,.25,7.35,20),mWood);
+mast.position.set(0,.225,0); mast.castShadow=mast.receiveShadow=true; struct.add(mast);
+const fin=new THREE.Mesh(new THREE.SphereGeometry(.26,20,14),mBrass);
+fin.position.set(0,3.92,0); fin.castShadow=true; struct.add(fin);
+bar(V3(0,3.85,0),V3(0,4.30,0),.09,mBrass);
+bar(V3(0,-3.45,-ZS),V3(0,5.20,-ZS),.095,mWood,12);
+bar(V3(0,-3.45, ZS),V3(0,2.95, ZS),.095,mWood,12);
+for(const yy of [.4,2.4]) bar(V3(0,yy,-ZS+.05),V3(0,yy,ZS-.05),.055,mWood);
+bar(V3(0,4.55,-ZS),V3(2.44,4.62,-.62),.05,mWood);
+bar(V3(0,2.50, ZS),V3(-2.44,3.86, .62),.05,mWood);
+
+/* radial arms that carry the spiral */
+let lastArm=-99;
+const armStep=Math.max(8,Math.round(2.3/DS));
+for(let i=0;i<SP.length;i++){
+  const p=SP[i], r=Math.hypot(p.x,p.z);
+  if(r<1.75||r>3.35) continue;
+  const ang=Math.atan2(p.z,p.x);
+  if(Math.min(Math.abs(ang-Math.PI/2),Math.abs(ang+Math.PI/2))<.32) continue;
+  if(i-lastArm<armStep) continue;
+  lastArm=i;
+  bar(V3(0,p.y-.55,0),V3(p.x*.86,p.y-.16,p.z*.86),.05,mWood,8);
+}
+
+/* ================= lift ================= */
+const liftGrp=new THREE.Group(); scene.add(liftGrp);
+for(const s of [-1,1]){
+  const rail=new THREE.Mesh(new RoundedBoxGeometry(.17,10.9,.23,2,.05),mIron);
+  rail.position.set(LIFT_X,2.0,LIFT_Z+s*1.15);
+  rail.castShadow=rail.receiveShadow=true; liftGrp.add(rail);
+}
+for(const yy of [-3.30,7.35]){
+  const bm=new THREE.Mesh(new RoundedBoxGeometry(.22,.22,2.55,2,.06),mIron);
+  bm.position.set(LIFT_X,yy,LIFT_Z); bm.castShadow=bm.receiveShadow=true; liftGrp.add(bm);
+}
+for(const sz of [-1,1])for(const sx of [-1,1])
+  bar(V3(LIFT_X,-1.4,LIFT_Z+sz*1.15),V3(LIFT_X+sx*.95,-3.45,LIFT_Z+sz*1.5),.06,mWood);
+
+const carriage=new THREE.Group(); scene.add(carriage);
+const tray=new THREE.Mesh(new RoundedBoxGeometry(1.42,.18,2.08,3,.05),mRail);
+tray.castShadow=tray.receiveShadow=true; carriage.add(tray);
+function lip(w,h,d,x,y,z){const m=new THREE.Mesh(new RoundedBoxGeometry(w,h,d,2,.03),mWood);
+  m.position.set(x,y,z); m.castShadow=m.receiveShadow=true; carriage.add(m);}
+for(const s of [-1,1]) lip(.09,.20,2.05,s*.66,.19,0);
+for(const s of [-1,1]) lip(1.42,.30,.09,0,.24,s*.99);
+for(const sx of [-1,1])for(const sz of [-1,1]){
+  const c=new THREE.Mesh(new THREE.CylinderGeometry(.045,.045,.34,10),mBrass);
+  c.position.set(sx*.66,.22,sz*.99); c.castShadow=true; carriage.add(c);
+}
+const rope=new THREE.Mesh(new THREE.CylinderGeometry(.025,.025,1,8),mRope);
+rope.castShadow=true; scene.add(rope);
+
+const pulleyMount=new THREE.Group();
+pulleyMount.position.set(LIFT_X,6.95,LIFT_Z); pulleyMount.rotation.y=Math.PI/2; scene.add(pulleyMount);
+const pulleyHub=new THREE.Group(); pulleyMount.add(pulleyHub);
+const wheel=new THREE.Mesh(new THREE.TorusGeometry(.26,.055,10,28),mBrass);
+wheel.castShadow=true; pulleyHub.add(wheel);
+for(let i=0;i<4;i++){const s=new THREE.Mesh(new THREE.BoxGeometry(.52,.045,.045),mBrass);
+  s.rotation.z=i*Math.PI/4; s.castShadow=true; pulleyHub.add(s);}
+const hub=new THREE.Mesh(new THREE.CylinderGeometry(.075,.075,.14,12),mBrass);
+hub.rotation.x=Math.PI/2; pulleyHub.add(hub);
+
+/* ================= marbles ================= */
+const MR=.23, G=15, DRAG=.6, VMAX=9, GAP=MR*2.06;
+const marbleGeo=new THREE.SphereGeometry(MR,36,24), swirl=swirlTex();
+const COLORS=[0xe8453c,0x2ea3f2,0xf2b134,0x39c07a,0xf06ca8,0x9b6cf0,0xff8a3d];
+const SLOTS=[[.32,0],[.32,-.66],[-.32,0],[.32,.66],[-.32,-.66],[-.32,.66]];
+const slotUsed=SLOTS.map(()=>null);
+function trayPos(i,out){out.set(LIFT_X+SLOTS[i][0],lift.y+TRAY_TOP+MR,LIFT_Z+SLOTS[i][1]);return out;}
+const TRAY_TOP=.09;
+
+const _a=new THREE.Vector3(),_b=new THREE.Vector3(),_r=new THREE.Vector3(),_u=new THREE.Vector3(),
+      _ax=new THREE.Vector3(),_tp=new THREE.Vector3();
+function marblePos(s,out,outT){
+  const f=clamp(s/DS,0,SP.length-1.001), i=Math.floor(f), t=f-i;
+  out.lerpVectors(SP[i],SP[i+1],t);
+  outT.subVectors(SP[i+1],SP[i]).normalize();
+  _r.crossVectors(outT,WU); if(_r.lengthSq()<1e-9)_r.set(1,0,0); _r.normalize();
+  _u.crossVectors(_r,outT).normalize();
+  out.addScaledVector(_u,MR); return out;
+}
+const marbles=[];
+for(let i=0;i<COLORS.length;i++){
+  const mat=new THREE.MeshPhysicalMaterial({color:COLORS[i],map:swirl,roughness:.07,metalness:0,
+    clearcoat:1,clearcoatRoughness:.05,envMapIntensity:1.4});
+  const mesh=new THREE.Mesh(marbleGeo,mat); mesh.castShadow=true; scene.add(mesh);
+  marbles.push({mesh,s:2.5+i*7.4,v:3,mode:'track',blend:0,from:new THREE.Vector3(),
+    slot:-1,tangent:new THREE.Vector3(1,0,0)});
+}
+
+/* ================= lift state machine ================= */
+const lift={st:'load',y:LIFT_BOT,t:0,k:0};
+const LIFT_SPEED=3.0;
+function startClear(){for(const m of marbles)if((m.mode==='track'||m.mode==='toTrack')&&m.s<GAP*1.35)return false;return true;}
+function leader(){let b=null;for(const m of marbles)if(m.mode==='track'&&(!b||m.s>b.s))b=m;return b;}
+function freeSlot(){for(let i=0;i<SLOTS.length;i++)if(!slotUsed[i])return i;return -1;}
+function trayEmpty(){for(const m of marbles)if(m.mode==='tray'||m.mode==='toTray')return false;return true;}
+
+function stepLift(dt){
+  if(lift.st==='up'){
+    lift.y+=LIFT_SPEED*dt;
+    if(lift.y>=LIFT_TOP){lift.y=LIFT_TOP;lift.st='hold';lift.t=0;lift.k=.1;}
+  }else if(lift.st==='down'){
+    lift.y-=LIFT_SPEED*dt;
+    if(lift.y<=LIFT_BOT){lift.y=LIFT_BOT;lift.st='load';lift.t=0;lift.k=0;}
+  }else if(lift.st==='hold'){
+    lift.t+=dt; lift.k-=dt;
+    if(lift.k<=0){
+      for(const m of marbles){
+        if(m.mode==='tray'&&startClear()){
+          m.mode='toTrack'; m.blend=0; m.from.copy(m.mesh.position);
+          m.s=.001; m.v=.45; slotUsed[m.slot]=null; m.slot=-1; break;
+        }
+      }
+      lift.k=.24;
+    }
+    if((trayEmpty()&&lift.t>.45)||lift.t>4.2) lift.st='down';
+  }else{
+    lift.t+=dt; lift.k-=dt;
+    if(lift.k<=0){
+      const ld=leader(), fi=freeSlot();
+      if(ld&&fi>=0&&ld.s>=L-.04){ld.mode='toTray';ld.blend=0;ld.from.copy(ld.mesh.position);ld.slot=fi;slotUsed[fi]=ld;}
+      lift.k=.2;
+    }
+    if(lift.t>1.25) lift.st='up';
+  }
+  carriage.position.y=lift.y;
+  const rb=lift.y+.34, rt=6.95;
+  rope.position.set(LIFT_X,(rb+rt)/2,LIFT_Z); rope.scale.y=Math.max(.06,rt-rb);
+  pulleyHub.rotation.z=-lift.y/.26;
+}
+
+/* ================= marble physics ================= */
+function stepTrack(dt){
+  const list=[];
+  for(const m of marbles) if(m.mode==='track') list.push(m);
+  list.sort((a,b)=>b.s-a.s);
+  for(const m of list){
+    const f=clamp(m.s/DS,0,SP.length-1.001), i=Math.floor(f);
+    _a.subVectors(SP[i+1],SP[i]).normalize();
+    m.v=Math.max(0,m.v+(-G*_a.y-DRAG*m.v)*dt);
+    if(m.v>VMAX)m.v=VMAX;
+    m.s+=m.v*dt; if(m.s>L)m.s=L;
+  }
+  for(let k=0;k<list.length-1;k++){
+    const lead=list[k],fol=list[k+1];
+    if(fol.s>lead.s-GAP){fol.s=lead.s-GAP; if(fol.v>lead.v)fol.v=lead.v;}
+  }
+}
+const ease=t=>t*t*(3-2*t);
+function stepMarbles(dt){
+  for(const m of marbles){
+    if(m.mode==='track'){
+      marblePos(m.s,m.mesh.position,m.tangent);
+      _ax.crossVectors(WU,m.tangent).normalize();
+      m.mesh.rotateOnWorldAxis(_ax,m.v*dt/MR);
+    }else if(m.mode==='toTray'){
+      m.blend=Math.min(1,m.blend+dt/.35);
+      trayPos(m.slot,_tp);
+      m.mesh.position.lerpVectors(m.from,_tp,ease(m.blend));
+      m.mesh.rotateOnWorldAxis(WU,dt*1.2);
+      if(m.blend>=1)m.mode='tray';
+    }else if(m.mode==='tray'){
+      trayPos(m.slot,m.mesh.position);
+    }else{
+      m.blend=Math.min(1,m.blend+dt/.35);
+      marblePos(m.s,_tp,m.tangent);
+      m.mesh.position.lerpVectors(m.from,_tp,ease(m.blend));
+      _ax.crossVectors(WU,m.tangent).normalize();
+      m.mesh.rotateOnWorldAxis(_ax,dt*3.5);
+      if(m.blend>=1)m.mode='track';
+    }
+  }
+}
+
+/* ================= camera drift + loop ================= */
+function updateCamera(t){
+  const a=.55+t*.062, r=17.2+Math.sin(t*.11)*1.5, y=5.0+Math.sin(t*.083+1.7)*2.6;
+  camera.position.set(camTgt.x+Math.cos(a)*r,y,camTgt.z+Math.sin(a)*r);
+  camera.lookAt(camTgt.x,camTgt.y+Math.sin(t*.07)*.4,camTgt.z);
+}
+addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+
+let prev=performance.now(), T=0;
+carriage.position.y=lift.y;
+function tick(now){
+  const dt=Math.min(.05,(now-prev)/1000); prev=now; T+=dt;
+  const n=2;
+  for(let i=0;i<n;i++){ stepLift(dt/n); stepTrack(dt/n); }
+  stepMarbles(dt);
+  updateCamera(T);
+  renderer.render(scene,camera);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

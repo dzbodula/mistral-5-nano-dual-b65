@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Same prompt, two models: three.js scenes by Mistral 5 Nano and Qwen4</title>
+<style>
+:root { color-scheme: dark; --line: #30363d; --soft: #9198a1; --blue: #4493f8; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: #0d1117; color: #f0f6fc; font: 15px/1.5 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+header { padding: 16px 20px 12px; display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
+h1 { font-size: 17px; margin: 0; font-weight: 600; }
+.row { display: flex; flex-wrap: wrap; gap: 4px; }
+button { font: inherit; color: var(--soft); background: none; border: 1px solid transparent; border-radius: 6px; padding: 6px 12px; min-height: 36px; cursor: pointer; }
+button:hover { color: #f0f6fc; background: #151b23; }
+button[aria-pressed=true] { color: #f0f6fc; background: #212830; border-color: var(--line); }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+#tries { margin-left: auto; }
+main { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 2px; background: var(--line); min-height: 360px; }
+figure { margin: 0; display: flex; flex-direction: column; background: #0d1117; min-width: 0; }
+iframe { flex: 1; width: 100%; min-height: 300px; border: 0; background: #000; }
+figcaption { padding: 10px 20px; display: flex; flex-wrap: wrap; gap: 2px 16px; align-items: baseline; }
+figcaption b { font-size: 16px; }
+figcaption span { color: var(--soft); font-variant-numeric: tabular-nums; }
+figcaption a { margin-left: auto; }
+a { color: var(--blue); }
+.bad { color: #f85149 !important; }
+footer { padding: 12px 20px 18px; color: var(--soft); }
+footer p { margin: 0 0 6px; max-width: 110ch; }
+@media (max-width: 720px) { main { grid-template-columns: 1fr; } iframe { min-height: 56vw; } #tries { margin-left: 0; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Same prompt, two models</h1>
+  <div class="row" id="scenes" role="group" aria-label="Scene"></div>
+  <div class="row" id="tries" role="group" aria-label="Try"></div>
+</header>
+<main id="pair"></main>
+<footer>
+  <p id="prompt"></p>
+  <p>Every page is shown exactly as the model wrote it, from one request with no repairs. <a href="https://github.com/dzbodula/mistral-5-nano-dual-b65/blob/main/docs/benchmarks.md#threejs-scenes">How this was made</a></p>
+</footer>
+<script type="module">
+const NAMES = { v8: "V8 engine", koi: "Koi pond", marble: "Marble run", train: "Steam train" };
+const MODELS = { mistral: "Mistral 5 Nano 95B", qwen: "Qwen4 35B" };
+const { prompts, runs } = await (await fetch("scenes.json")).json();
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const tries = [...new Set(runs.map((r) => r.round))].sort();
+let [scene, round] = location.hash.slice(1).split("/");
+scene = scene in prompts ? scene : Object.keys(prompts)[0];
+round = tries.includes(+round) ? +round : tries[0];
+
+function show() {
+  history.replaceState(null, "", `#${scene}/${round}`);
+  $("scenes").replaceChildren(...Object.keys(prompts).map((s) => el("button", { type: "button", textContent: NAMES[s] ?? s, ariaPressed: String(s === scene), onclick: () => { scene = s; show(); } })));
+  $("tries").replaceChildren(...tries.map((n) => el("button", { type: "button", textContent: `Try ${n}`, ariaPressed: String(n === round), onclick: () => { round = n; show(); } })));
+  $("prompt").textContent = "The scene asked for: " + prompts[scene];
+  $("pair").replaceChildren(...Object.entries(MODELS).map(([m, name]) => {
+    const r = runs.find((x) => x.scene === scene && x.model === m && x.round === round), src = `${scene}/${m}-${round}.html`;
+    if (!r) return el("figure", {}, el("figcaption", {}, el("b", { textContent: name }), el("span", { textContent: "no run" })));
+    const frame = el("iframe", { src, title: `${NAMES[scene]} by ${name}, try ${round}` });
+    frame.setAttribute("sandbox", "allow-scripts");
+    const cap = el("figcaption", {}, el("b", { textContent: name }), el("span", { textContent: `${Math.round(r.seconds)} s` }), el("span", { textContent: `${r.lines} lines` }));
+    const why = r.finish === "length" ? "never finished its answer" : r.moves === false ? (r.errors ? "crashes: " + r.errors[0] : "stays blank") : "";
+    if (why) cap.append(el("span", { className: "bad", textContent: why }));
+    cap.append(el("a", { href: src, target: "_blank", rel: "noopener", textContent: "Open alone" }));
+    return el("figure", {}, frame, cap);
+  }));
+}
+addEventListener("hashchange", () => { const [s, n] = location.hash.slice(1).split("/"); if (s in prompts) { scene = s; round = tries.includes(+n) ? +n : tries[0]; show(); } });
+show();
+</script>
+</body>
+</html>

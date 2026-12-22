@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Wooden Marble Run</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #1a1a2e; }
+  canvas { display: block; }
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+// --- Scene Setup ---
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1a1a2e);
+scene.fog = new THREE.Fog(0x1a1a2e, 25, 60);
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+// --- Lights ---
+const ambient = new THREE.AmbientLight(0xffffff, 0.5);
+scene.add(ambient);
+
+const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.8);
+scene.add(hemi);
+
+const dir = new THREE.DirectionalLight(0xffffff, 2.0);
+dir.position.set(10, 20, 10);
+dir.castShadow = true;
+dir.shadow.mapSize.width = 2048;
+dir.shadow.mapSize.height = 2048;
+dir.shadow.camera.near = 0.5;
+dir.shadow.camera.far = 60;
+dir.shadow.camera.left = -15;
+dir.shadow.camera.right = 15;
+dir.shadow.camera.top = 15;
+dir.shadow.camera.bottom = -15;
+dir.shadow.bias = -0.0005;
+scene.add(dir);
+
+// --- Materials ---
+const woodMaterial = new THREE.MeshStandardMaterial({ color: 0x8B5A2B, roughness: 0.8, metalness: 0.1 });
+const darkWoodMaterial = new THREE.MeshStandardMaterial({ color: 0x5C3A21, roughness: 0.9, metalness: 0.05 });
+const frameMaterial = new THREE.MeshStandardMaterial({ color: 0x4A2E1A, roughness: 0.9, metalness: 0.05 });
+const baseMaterial = new THREE.MeshStandardMaterial({ color: 0x3A2A1A, roughness: 0.9 });
+const bladeMaterial = new THREE.MeshStandardMaterial({ color: 0x6B4423, roughness: 0.7, metalness: 0.1 });
+
+// --- Constants ---
+const liftAxisX = -5;
+const liftAxisZ = 0;
+const liftBottomY = 1;
+const liftTopY = 10;
+const liftRadius = 0.5;
+const liftTurns = 4;
+const marbleRadius = 0.22;
+const trackWidth = 0.7;
+const trackThickness = 0.12;
+
+// --- Main Track Curve Points ---
+const mainPoints = [];
+
+// Zigzag points (from top to spiral start)
+const zigzagPoints = [
+  new THREE.Vector3(-4.5, 10, 0), // A / lift top
+  new THREE.Vector3(3, 9, 0),
+  new THREE.Vector3(4, 8.5, 1),
+  new THREE.Vector3(-3, 7.5, 1),
+  new THREE.Vector3(-4, 7, 2),
+  new THREE.Vector3(3, 6, 2),
+  new THREE.Vector3(4, 5.5, 3),
+];
+mainPoints.push(...zigzagPoints);
+
+// Spiral generation
+const spiralCenter = new THREE.Vector3(-5, 0, 0);
+const spiralStart = new THREE.Vector3(0, 5, 3);
+const dx = spiralStart.x - spiralCenter.x;
+const dz = spiralStart.z - spiralCenter.z;
+const startRadius = Math.sqrt(dx * dx + dz * dz);
+const startAngle = Math.atan2(dz, dx);
+const endRadius = 0.5;
+const totalAngle = 6 * Math.PI - startAngle; // ends at angle 6π (0 mod 2π)
+const spiralSegments = 60;
+for (let i = 0; i <= spiralSegments; i++) {
+  const t = i / spiralSegments;
+  const angle = startAngle + t * totalAngle;
+  const radius = startRadius + t * (endRadius - startRadius);
+  const y = 5 + t * (liftBottomY - 5);
+  const x = spiralCenter.x + radius * Math.cos(angle);
+  const z = spiralCenter.z + radius * Math.sin(angle);
+  mainPoints.push(new THREE.Vector3(x, y, z));
+}
+
+// --- Main Curve ---
+const mainCurve = new THREE.CatmullRomCurve3(mainPoints, false, 'centripetal');
+const mainLength = mainCurve.getLength();
+
+// --- Lift Curve (Helix) ---
+const liftPoints = [];
+const liftSegments = 100;
+for (let i = 0; i <= liftSegments; i++) {
+  const t = i / liftSegments;
+  const angle = t * liftTurns * 2 * Math.PI;
+  const y = liftBottomY + t * (liftTopY - liftBottomY);
+  const x = liftAxisX + liftRadius * Math.cos(angle);
+  const z = liftAxisZ + liftRadius * Math.sin(angle);
+  liftPoints.push(new THREE.Vector3(x, y, z));
+}
+const liftCurve = new THREE.CatmullRomCurve3(liftPoints, false, 'centripetal');
+const liftLength = liftCurve.getLength();
+
+// --- Track Mesh Creation ---
+function createTrackMesh(curve, width, thickness, material) {
+  const segments = 800;
+  const positions = [];
+  const indices = [];
+  const up = new THREE.Vector3(0, 1, 0);
+  const tempSide = new THREE.Vector3();
+  const tempNormal = new THREE.Vector3();
+  const tempTangent = new THREE.Vector3();
+  const tempPos = new THREE.Vector3();
+
+  for (let i = 0; i <= segments; i++) {
+    const u = i / segments;
+    curve.getPointAt(u, tempPos);
+    curve.getTangentAt(u, tempTangent).normalize();
+    tempSide.crossVectors(tempTangent, up).normalize();
+    tempNormal.crossVectors(tempSide, tempTangent).normalize();
+    const halfW = width / 2;
+    const halfH = thickness / 2;
+
+    // left top
+    positions.push(
+      tempPos.x + tempSide.x * halfW + tempNormal.x * halfH,
+      tempPos.y + tempSide.y * halfW + tempNormal.y * halfH,
+      tempPos.z + tempSide.z * halfW + tempNormal.z * halfH
+    );
+    // right top
+    positions.push(
+      tempPos.x - tempSide.x * halfW + tempNormal.x * halfH,
+      tempPos.y - tempSide.y * halfW + tempNormal.y * halfH,
+      tempPos.z - tempSide.z * halfW + tempNormal.z * halfH
+    );
+    // left bottom
+    positions.push(
+      tempPos.x + tempSide.x * halfW - tempNormal.x * halfH,
+      tempPos.y + tempSide.y * halfW - tempNormal.y * halfH,
+      tempPos.z + tempSide.z * halfW - tempNormal.z * halfH
+    );
+    // right bottom
+    positions.push(
+      tempPos.x - tempSide.x * halfW - tempNormal.x * halfH,
+      tempPos.y - tempSide.y * halfW - tempNormal.y * halfH,
+      tempPos.z - tempSide.z * halfW - tempNormal.z * halfH
+    );
+  }
+
+  for (let i = 0; i < segments; i++) {
+    const a = i * 4;
+    const b = (i + 1) * 4;
+    // top
+    indices.push(a + 0, b + 0, a + 1);
+    indices.push(a + 1, b + 0, b + 1);
+    // bottom
+    indices.push(a + 2, a + 3, b + 2);
+    indices.push(a + 3, b + 3, b + 2);
+    // left
+    indices.push(a + 0, a + 2, b + 0);
+    indices.push(a + 2, b + 2, b + 0);
+    // right
+    indices.push(a + 1, b + 1, a + 3);
+    indices.push(a + 3, b + 1, b + 3);
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+const trackMesh = createTrackMesh(mainCurve, trackWidth, trackThickness, woodMaterial);
+scene.add(trackMesh);
+
+// --- Lift Visuals ---
+// Central shaft
+const shaftHeight = liftTopY - liftBottomY;
+const shaftGeom = new THREE.CylinderGeometry(0.12, 0.12, shaftHeight, 8);
+const shaft = new THREE.Mesh(shaftGeom, darkWoodMaterial);
+shaft.position.set(liftAxisX, (liftBottomY + liftTopY) / 2, liftAxisZ);
+shaft.castShadow = true;
+shaft.receiveShadow = true;
+scene.add(shaft);
+
+// Helical blade (coil) - centered for rotation
+const bladeGroup = new THREE.Group();
+bladeGroup.position.set(liftAxisX, liftBottomY, liftAxisZ);
+scene.add(bladeGroup);
+
+const bladeRadius = liftRadius + 0.3; // 0.8
+const bladePoints = [];
+for (let i = 0; i <= 200; i++) {
+  const t = i / 200;
+  const angle = t * liftTurns * 2 * Math.PI;
+  const y = t * (liftTopY - liftBottomY); // from 0 to height
+  const x = bladeRadius * Math.cos(angle);
+  const z = bladeRadius * Math.sin(angle);
+  bladePoints.push(new THREE.Vector3(x, y, z));
+}
+const bladeCurve = new THREE.CatmullRomCurve3(bladePoints);
+const bladeGeom = new THREE.TubeGeometry(bladeCurve, 200, 0.08, 8, false);
+const blade = new THREE.Mesh(bladeGeom, bladeMaterial);
+blade.castShadow = true;
+blade.receiveShadow = true;
+bladeGroup.add(blade);
+
+// Frame around lift
+const frameRadius = 1.0;
+const frameHeight = liftTopY - liftBottomY + 2; // extends below and above
+const frameCenterY = (liftBottomY + liftTopY) / 2;
+const postGeom = new THREE.BoxGeometry(0.15, frameHeight, 0.15);
+for (let i = 0; i < 4; i++) {
+  const angle = i * Math.PI / 2 + Math.PI / 4;
+  const px = liftAxisX + frameRadius * Math.cos(angle);
+  const pz = liftAxisZ + frameRadius * Math.sin(angle);
+  const post = new THREE.Mesh(postGeom, frameMaterial);
+  post.position.set(px, frameCenterY, pz);
+  post.castShadow = true;
+  post.receiveShadow = true;
+  scene.add(post);
+}
+
+function createRing(y, radius, thickness) {
+  const ringGeom = new THREE.TorusGeometry(radius, thickness, 8, 32);
+  const ring = new THREE.Mesh(ringGeom, frameMaterial);
+  ring.rotation.x = Math.PI / 2;
+  ring.position.set(liftAxisX, y, liftAxisZ);
+  ring.castShadow = true;
+  ring.receiveShadow = true;
+  scene.add(ring);
+}
+createRing(liftBottomY, frameRadius, 0.08);
+createRing(liftTopY, frameRadius, 0.08);
+createRing((liftBottomY + liftTopY) / 2, frameRadius, 0.08);
+
+// --- Base Platform ---
+const baseGeom = new THREE.CylinderGeometry(8, 8, 0.4, 64);
+const base = new THREE.Mesh(baseGeom, baseMaterial);
+base.position.set(0, -0.2, 0);
+base.receiveShadow = true;
+scene.add(base);
+
+// --- Marbles ---
+const numMarbles = 10;
+const marbles = [];
+const marbleColors = [0xff6b6b, 0x4ecdc4, 0xffe66d, 0x95e1d3, 0xf38181, 0xf8b195, 0x6c5b7b, 0x355c7d, 0xc06c84, 0xf67280];
+const marbleGeom = new THREE.SphereGeometry(marbleRadius, 16, 16);
+
+for (let i = 0; i < numMarbles; i++) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: marbleColors[i % marbleColors.length],
+    roughness: 0.25,
+    metalness: 0.5
+  });
+  const mesh = new THREE.Mesh(marbleGeom, mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+
+  const marble = {
+    mesh,
+    state: 'track',
+    u: (i / numMarbles) * 0.95,
+    v: 1.0,
+    liftU: 0,
+    transitionT: 0,
+    transitionStart: new THREE.Vector3(),
+    transitionEnd: new THREE.Vector3(),
+    nextState: 'lift',
+  };
+  marbles.push(marble);
+}
+
+// --- Helper Functions for Marble Positions ---
+const upVector = new THREE.Vector3(0, 1, 0);
+const tempSide = new THREE.Vector3();
+const tempNormal = new THREE.Vector3();
+const tempTangent = new THREE.Vector3();
+const tempPos = new THREE.Vector3();
+
+let liftRotation = 0;
+
+function getTrackMarblePosition(u, out) {
+  mainCurve.getPointAt(u, tempPos);
+  mainCurve.getTangentAt(u, tempTangent).normalize();
+  tempSide.crossVectors(tempTangent, upVector).normalize();
+  tempNormal.crossVectors(tempSide, tempTangent).normalize();
+  out.copy(tempPos).addScaledVector(tempNormal, trackThickness / 2 + marbleRadius);
+  return out;
+}
+
+function getLiftMarblePosition(liftU, out) {
+  const angle = liftTurns * 2 * Math.PI * liftU + liftRotation;
+  const y = liftBottomY + (liftTopY - liftBottomY) * liftU;
+  const x = liftAxisX + liftRadius * Math.cos(angle);
+  const z = liftAxisZ + liftRadius * Math.sin(angle);
+  out.set(x, y, z);
+  return out;
+}
+
+// --- Animation Loop ---
+const clock = new THREE.Clock();
+const gravity = 9.8;
+const liftSpeed = 4.0;
+const minSpeed = 0.5;
+const maxSpeed = 15;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const time = clock.getElapsedTime();
+
+  // Camera drift
+  const center = new THREE.Vector3(0, 5, 0);
+  const camAngle = time * 0.08;
+  const camRadius = 18 + Math.sin(time * 0.15) * 2;
+  const camHeight = 8 + Math.sin(time * 0.2) * 3;
+  camera.position.set(
+    center.x + camRadius * Math.cos(camAngle),
+    camHeight,
+    center.z + camRadius * Math.sin(camAngle)
+  );
+  camera.lookAt(center);
+
+  // Rotate lift screw
+  liftRotation += dt * 2.0;
+  bladeGroup.rotation.y = liftRotation;
+
+  // Update marbles
+  for (const marble of marbles) {
+    if (marble.state === 'track') {
+      const tangent = mainCurve.getTangentAt(marble.u).normalize();
+      const a = -gravity * tangent.y;
+      marble.v += a * dt;
+      if (marble.v < minSpeed) marble.v = minSpeed;
+      if (marble.v > maxSpeed) marble.v = maxSpeed;
+      marble.u += (marble.v / mainLength) * dt;
+      if (marble.u >= 1) {
+        marble.u = 1;
+        getTrackMarblePosition(1, marble.transitionStart);
+        getLiftMarblePosition(0, marble.transitionEnd);
+        marble.transitionT = 0;
+        marble.state = 'transition';
+        marble.nextState = 'lift';
+      } else {
+        getTrackMarblePosition(marble.u, marble.mesh.position);
+      }
+    } else if (marble.state === 'lift') {
+      marble.liftU += (liftSpeed / liftLength) * dt;
+      if (marble.liftU >= 1) {
+        marble.liftU = 1;
+        getLiftMarblePosition(1, marble.transitionStart);
+        getTrackMarblePosition(0, marble.transitionEnd);
+        marble.transitionT = 0;
+        marble.state = 'transition';
+        marble.nextState = 'track';
+      } else {
+        getLiftMarblePosition(marble.liftU, marble.mesh.position);
+      }
+    } else if (marble.state === 'transition') {
+      marble.transitionT += dt / 0.25; // 0.25 seconds
+      if (marble.nextState === 'lift') {
+        getLiftMarblePosition(0, marble.transitionEnd);
+      } else {
+        getTrackMarblePosition(0, marble.transitionEnd);
+      }
+      if (marble.transitionT >= 1) {
+        marble.transitionT = 1;
+        if (marble.nextState === 'lift') {
+          marble.state = 'lift';
+          marble.liftU = 0;
+          getLiftMarblePosition(0, marble.mesh.position);
+        } else {
+          marble.state = 'track';
+          marble.u = 0;
+          marble.v = minSpeed;
+          getTrackMarblePosition(0, marble.mesh.position);
+        }
+      }
+      marble.mesh.position.lerpVectors(marble.transitionStart, marble.transitionEnd, marble.transitionT);
+    }
+  }
+
+  renderer.render(scene, camera);
+}
+
+animate();
+
+// --- Resize Handler ---
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Koi Pond</title>
+<style>
+  html,body{margin:0;padding:0;overflow:hidden;background:#0b1418;}
+  canvas{display:block;}
+</style>
+</head>
+<body>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+/* ---------- renderer / scene / camera ---------- */
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x18262c);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth/window.innerHeight, 0.1, 300);
+
+const POND_R = 12;
+const WATER_Y = 0.8;
+const sunDir = new THREE.Vector3(0.45, 0.85, 0.3).normalize();
+
+scene.add(new THREE.HemisphereLight(0xbfd6e0, 0x3a4030, 0.9));
+const sun = new THREE.DirectionalLight(0xfff2dd, 1.6);
+sun.position.copy(sunDir).multiplyScalar(30);
+scene.add(sun);
+
+/* ---------- shared shader helpers ---------- */
+const GLSL_NOISE = `
+float hash21(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453123); }
+float vnoise(vec2 p){
+  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(hash21(i),hash21(i+vec2(1.,0.)),f.x),
+             mix(hash21(i+vec2(0.,1.)),hash21(i+vec2(1.,1.)),f.x), f.y);
+}`;
+
+/* ---------- pond bottom with caustics ---------- */
+const bottomMat = new THREE.ShaderMaterial({
+  uniforms:{ uTime:{value:0} },
+  vertexShader:`
+    varying vec3 vW;
+    void main(){
+      vec4 wp = modelMatrix*vec4(position,1.0);
+      vW = wp.xyz;
+      gl_Position = projectionMatrix*viewMatrix*wp;
+    }`,
+  fragmentShader:`
+    varying vec3 vW;
+    uniform float uTime;
+    ${GLSL_NOISE}
+    void main(){
+      vec2 uv = vW.xz;
+      float n = vnoise(uv*0.9)*0.65 + vnoise(uv*2.3)*0.35;
+      vec3 sand = mix(vec3(0.42,0.39,0.32), vec3(0.56,0.52,0.42), n);
+      float pebble = step(0.82, hash21(floor(uv*3.5)));
+      sand *= 1.0 - 0.22*pebble;
+      float rr = length(uv)/12.0;
+      float depth = smoothstep(1.05, 0.5, rr);
+      // caustics
+      float t = uTime*0.55;
+      vec2 q = uv*0.45;
+      vec2 w1 = q + vec2(sin(q.y*1.6+t), cos(q.x*1.6-t*0.8));
+      float c = sin(w1.x*3.1+t*1.2)*sin(w1.y*3.1-t);
+      vec2 w2 = q*1.8 + vec2(sin(q.y*2.4-t*1.1), cos(q.x*2.1+t*0.9));
+      c += sin(w2.x*3.0)*sin(w2.y*3.0+t*1.15);
+      c = c*0.25+0.5;
+      float caus = pow(c, 4.5)*2.2;
+      // slow big light patches
+      float drift = 0.85 + 0.3*vnoise(uv*0.13 + vec2(t*0.08, -t*0.05));
+      vec3 col = sand*(0.62+0.34*depth)*drift;
+      col += caus*vec3(0.85,0.93,0.86)*(0.35+0.75*depth)*0.55;
+      col *= 1.0 - 0.3*smoothstep(0.82,1.04,rr);
+      gl_FragColor = vec4(col,1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+const bottom = new THREE.Mesh(new THREE.CircleGeometry(POND_R+0.25, 96).rotateX(-Math.PI/2), bottomMat);
+scene.add(bottom);
+
+/* ---------- bank (ground around the pond) ---------- */
+const groundMat = new THREE.ShaderMaterial({
+  vertexShader:`
+    varying vec3 vW;
+    void main(){
+      vec4 wp = modelMatrix*vec4(position,1.0);
+      vW = wp.xyz;
+      gl_Position = projectionMatrix*viewMatrix*wp;
+    }`,
+  fragmentShader:`
+    varying vec3 vW;
+    ${GLSL_NOISE}
+    void main(){
+      float n = vnoise(vW.xz*0.55)*0.65 + vnoise(vW.xz*2.1)*0.35;
+      vec3 col = mix(vec3(0.13,0.20,0.09), vec3(0.30,0.37,0.16), n);
+      col *= 0.75+0.5*vnoise(vW.xz*0.12);
+      float rr = length(vW.xz);
+      col = mix(col, vec3(0.32,0.27,0.20), smoothstep(14.5,12.3,rr)*0.85);
+      gl_FragColor = vec4(col,1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+const bank = new THREE.Mesh(new THREE.RingGeometry(POND_R+0.1, 70, 96, 6).rotateX(-Math.PI/2), groundMat);
+bank.position.y = 0.62;
+scene.add(bank);
+
+/* ---------- pond wall ---------- */
+const wall = new THREE.Mesh(
+  new THREE.CylinderGeometry(POND_R+0.12, POND_R-0.12, 0.78, 96, 1, true),
+  new THREE.MeshStandardMaterial({color:0x474038, roughness:1, side:THREE.DoubleSide})
+);
+wall.position.y = 0.28;
+scene.add(wall);
+
+/* ---------- water surface ---------- */
+const waterMat = new THREE.ShaderMaterial({
+  transparent:true, depthWrite:false,
+  uniforms:{ uTime:{value:0} },
+  vertexShader:`
+    varying vec3 vW; varying vec3 vN;
+    uniform float uTime;
+    void main(){
+      vec4 wp = modelMatrix*vec4(position,1.0);
+      float a = wp.x*1.3 + uTime*1.1, b = wp.z*1.7 - uTime*0.9;
+      float w2 = (wp.x+wp.z)*2.1 + uTime*1.6;
+      wp.y += (sin(a)*sin(b)*0.5 + sin(w2)*0.5)*0.04;
+      vN = normalize(vec3(-cos(a)*sin(b)*0.05, 1.0, -cos(w2)*0.084));
+      vW = wp.xyz;
+      gl_Position = projectionMatrix*viewMatrix*wp;
+    }`,
+  fragmentShader:`
+    varying vec3 vW; varying vec3 vN;
+    uniform float uTime;
+    void main(){
+      vec3 V = normalize(cameraPosition - vW);
+      vec3 N = normalize(vN);
+      float fr = pow(1.0 - max(dot(V,N),0.0), 3.0);
+      vec2 p = vW.xz; float t = uTime;
+      float w = sin(p.x*3.1+t*1.2)*sin(p.y*2.7-t)*0.5
+              + sin(p.x*1.7-p.y*2.3+t*0.8)*0.3
+              + sin((p.x+p.y)*4.3-t*1.5)*0.25;
+      float g = pow(max(w,0.0), 6.0);
+      float g2 = pow(max(sin(p.x*7.0-t*2.1)*sin(p.y*6.3+t*1.4),0.0), 10.0)*0.7;
+      vec3 deep = vec3(0.09,0.21,0.23);
+      vec3 sky  = vec3(0.60,0.72,0.80);
+      vec3 col = mix(deep, sky, clamp(fr*0.9,0.0,1.0));
+      col += (g+g2)*vec3(0.45,0.5,0.5);
+      float alpha = clamp(0.30 + fr*0.45 + (g+g2)*0.4, 0.0, 0.88);
+      gl_FragColor = vec4(col, alpha);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+});
+const water = new THREE.Mesh(new THREE.CircleGeometry(POND_R+0.15, 96).rotateX(-Math.PI/2), waterMat);
+water.position.y = WATER_Y;
+water.renderOrder = 10;
+scene.add(water);
+
+/* ---------- stones ---------- */
+{
+  const geo = new THREE.DodecahedronGeometry(1, 0);
+  const mat = new THREE.MeshStandardMaterial({color:0xffffff, roughness:0.95, flatShading:true});
+  const N = 54;
+  const stones = new THREE.InstancedMesh(geo, mat, N);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(),
+        s = new THREE.Vector3(), p = new THREE.Vector3(), c = new THREE.Color();
+  for(let i=0;i<N;i++){
+    const a = (i/N)*Math.PI*2 + (Math.random()-0.5)*0.18;
+    let r, y;
+    if(Math.random()<0.35){ r = POND_R-0.4-Math.random()*1.6; y = -0.06; }
+    else { r = POND_R+0.25+Math.random()*0.9; y = 0.42; }
+    const sc = 0.32+Math.random()*0.6;
+    p.set(Math.cos(a)*r, y+ (Math.random()<0.5?0:0.12), Math.sin(a)*r);
+    e.set(Math.random()*Math.PI, Math.random()*Math.PI, Math.random()*Math.PI);
+    q.setFromEuler(e);
+    s.set(sc*(0.8+Math.random()*0.6), sc*0.55, sc*(0.8+Math.random()*0.6));
+    m.compose(p,q,s);
+    stones.setMatrixAt(i,m);
+    const g = 0.34+Math.random()*0.3;
+    c.setRGB(g*(0.95+Math.random()*0.15), g, g*(0.9+Math.random()*0.2));
+    stones.setColorAt(i,c);
+  }
+  scene.add(stones);
+}
+
+/* ---------- lily pads ---------- */
+const pads = [];
+{
+  const greens = [0x2f7a34, 0x3c8a3a, 0x27682e, 0x4a9440];
+  for(let cl=0; cl<4; cl++){
+    const ca = Math.random()*Math.PI*2, cr = 3+Math.random()*(POND_R-5);
+    const cx = Math.cos(ca)*cr, cz = Math.sin(ca)*cr;
+    const np = 2+Math.floor(Math.random()*2);
+    for(let i=0;i<np;i++){
+      const pr = 0.8+Math.random()*0.6;
+      const g = new THREE.CircleGeometry(pr, 26, 0.35, Math.PI*2-0.72).rotateX(-Math.PI/2);
+      const mat = new THREE.MeshStandardMaterial({
+        color: greens[Math.floor(Math.random()*greens.length)],
+        roughness:0.7, side:THREE.DoubleSide});
+      const pad = new THREE.Mesh(g, mat);
+      pad.position.set(cx+(Math.random()-0.5)*2.2, WATER_Y+0.035+Math.random()*0.01, cz+(Math.random()-0.5)*2.2);
+      pad.rotation.y = Math.random()*Math.PI*2;
+      scene.add(pad);
+      pads.push({mesh:pad, seed:Math.random()*10, base:pad.position.y});
+    }
+  }
+  // a lotus flower on the first pad
+  const f = new THREE.Group();
+  const petalGeo = new THREE.SphereGeometry(0.09, 8, 6);
+  const petalMat = new THREE.MeshStandardMaterial({color:0xf2a8c4, roughness:0.6});
+  for(let i=0;i<8;i++){
+    const p = new THREE.Mesh(petalGeo, petalMat);
+    const a = i/8*Math.PI*2;
+    p.scale.set(1, 0.45, 1.9);
+    p.position.set(Math.cos(a)*0.11, 0.02, Math.sin(a)*0.11);
+    p.rotation.y = -a;
+    p.rotation.x = -0.5;
+    f.add(p);
+  }
+  const core = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6),
+    new THREE.MeshStandardMaterial({color:0xf0c93e, roughness:0.6}));
+  core.position.y = 0.05;
+  f.add(core);
+  const host = pads[0];
+  f.position.set(host.mesh.position.x, host.base+0.03, host.mesh.position.z);
+  scene.add(f);
+  pads.push({mesh:f, seed:3, base:f.position.y});
+}
+
+/* ---------- koi ---------- */
+const KOI_VERT = `
+  attribute float aS;
+  varying vec3 vColor; varying vec3 vN; varying vec3 vV;
+  uniform float uTime, uPhase, uAmp, uSwim, uBob;
+  void main(){
+    float s = clamp(aS, 0.0, 1.0);
+    float ph = s*4.5 - uTime*uSwim + uPhase;
+    float ang = sin(ph)*uAmp*s;
+    float c = cos(ang), sn = sin(ang);
+    vec3 p = position;
+    p.xz = vec2(p.x*c - p.z*sn, p.x*sn + p.z*c);
+    p.y += sin(ph+2.0)*uBob*s;
+    vec3 n = normal;
+    n.xz = vec2(n.x*c - n.z*sn, n.x*sn + n.z*c);
+    vec4 wp = modelMatrix*vec4(p,1.0);
+    vN = normalize(mat3(modelMatrix)*n);
+    vColor = color;
+    vV = normalize(cameraPosition - wp.xyz);
+    gl_Position = projectionMatrix*viewMatrix*wp;
+  }`;
+const KOI_FRAG = `
+  varying vec3 vColor; varying vec3 vN; varying vec3 vV;
+  void main(){
+    vec3 n = normalize(vN);
+    vec3 L = normalize(vec3(0.45,0.85,0.3));
+    float diff = max(dot(n,L),0.0);
+    vec3 amb = mix(vec3(0.26,0.30,0.33), vec3(0.60,0.64,0.68), n.y*0.5+0.5);
+    vec3 h = normalize(L+vV);
+    float spec = pow(max(dot(n,h),0.0), 70.0)*0.55;
+    vec3 col = vColor*(amb+diff*0.8) + vec3(spec);
+    col = mix(col, vec3(0.32,0.46,0.5), 0.13);
+    gl_FragColor = vec4(col,1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }`;
+
+function koiColor(s, a, seed){
+  const top = (Math.cos(a)+1)*0.5;
+  const v = Math.sin(s*6.0+seed) + Math.sin(s*11.0+a*2.0+seed*1.7)
+          + Math.sin(a*3.0+s*4.0+seed*0.6) + Math.sin(a*5.0-s*7.0+seed*2.2);
+  const v2 = Math.sin(s*9.0-seed*2.0+1.0) + Math.sin(a*4.0+s*6.0+seed*1.1)
+           + Math.sin(s*17.0+a*3.0+seed*0.3);
+  if(v2 > 1.05 && top > 0.4) return [0.07,0.065,0.06];
+  if(v > 0.55 - 0.95*top) return [0.94,0.42,0.09];
+  return [0.93,0.91,0.86];
+}
+
+function buildKoi(len, maxR, seed){
+  const SEG=26, RAD=10;
+  const pos=[], nor=[], col=[], aS=[], idx=[];
+  const prof=[[0,0.04],[0.08,0.38],[0.2,0.8],[0.4,1.0],[0.6,0.9],[0.8,0.48],[0.95,0.16],[1.0,0.06]];
+  const profAt = s=>{
+    for(let i=0;i<prof.length-1;i++){
+      const [s0,r0]=prof[i],[s1,r1]=prof[i+1];
+      if(s<=s1){ const t=(s-s0)/(s1-s0); return r0+(r1-r0)*t; }
+    }
+    return 0.06;
+  };
+  for(let i=0;i<=SEG;i++){
+    const s=i/SEG, x=s*len, r=profAt(s)*maxR, ry=r*0.88;
+    for(let j=0;j<=RAD;j++){
+      const a=j/RAD*Math.PI*2;
+      pos.push(x, Math.cos(a)*ry, Math.sin(a)*r);
+      const ny=Math.cos(a)*r, nz=Math.sin(a)*ry;
+      const il=1/Math.hypot(ny,nz);
+      nor.push(0, ny*il, nz*il);
+      const c=koiColor(s,a,seed);
+      col.push(c[0],c[1],c[2]);
+      aS.push(s);
+    }
+  }
+  for(let i=0;i<SEG;i++) for(let j=0;j<RAD;j++){
+    const a=i*(RAD+1)+j, b=a+RAD+1;
+    idx.push(a,b,a+1, b,b+1,a+1);
+  }
+  // fins (same shader attributes)
+  const addV=(x,y,z,c,s)=>{ pos.push(x,y,z); nor.push(0,1,0); col.push(c[0],c[1],c[2]); aS.push(s); };
+  const base = pos.length/3;
+  const x0=len*0.94, x1=len*1.32, w=maxR*1.4;
+  const tc = (seed%2<1) ? [0.94,0.55,0.2] : [0.92,0.9,0.85];
+  addV(x0,0,0, tc, 1);
+  addV(x1,0.03,-w, tc, 1);
+  addV(x1,0,-0.35*w, tc, 1);
+  addV(x1,0,0, tc, 1);
+  addV(x1,0,0.35*w, tc, 1);
+  addV(x1,0.03,w, tc, 1);
+  idx.push(base,base+1,base+2, base,base+2,base+3, base,base+3,base+4, base,base+4,base+5);
+  for(const side of [-1,1]){
+    const b2 = pos.length/3;
+    const px=len*0.22, py=-0.01, pz=side*maxR*0.7;
+    addV(px,py,pz, [0.9,0.88,0.82], 0.22);
+    addV(px+len*0.15, py-0.03, pz+side*maxR*0.95, [0.88,0.86,0.8], 0.22);
+    addV(px+len*0.05, py-0.02, pz+side*maxR*0.5, [0.9,0.88,0.82], 0.22);
+    idx.push(b2,b2+1,b2+2);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor,3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col,3));
+  g.setAttribute('aS', new THREE.Float32BufferAttribute(aS,1));
+  g.setIndex(idx);
+  return g;
+}
+
+const koi = [];
+function addKoi(){
+  const seed = Math.random()*40;
+  const len = 1.7+Math.random()*0.7;
+  const geo = buildKoi(len, len*0.155, seed);
+  const mat = new THREE.ShaderMaterial({
+    vertexShader:KOI_VERT, fragmentShader:KOI_FRAG,
+    vertexColors:true, side:THREE.DoubleSide,
+    uniforms:{
+      uTime:{value:0},
+      uPhase:{value:Math.random()*6.28},
+      uAmp:{value:0.085+Math.random()*0.05},
+      uSwim:{value:4.2+Math.random()*1.8},
+      uBob:{value:0.045}
+    }
+  });
+  const grp = new THREE.Group();
+  grp.rotation.order = 'YXZ';
+  grp.add(new THREE.Mesh(geo, mat));
+  scene.add(grp);
+  const h = Math.random()*6.28, r = Math.sqrt(Math.random())*(POND_R-4.5);
+  koi.push({
+    g:grp, mat, x:Math.cos(h)*r, z:Math.sin(h)*r, h,
+    base:0.26+Math.random()*0.24,
+    speed:0.85+Math.random()*0.5,
+    seed, turn:0
+  });
+}
+for(let i=0;i<9;i++) addKoi();
+
+/* ---------- animation ---------- */
+const clock = new THREE.Clock();
+const clampR = (x,z,rm)=>{
+  const r = Math.hypot(x,z);
+  if(r>rm){ x*=rm/r; z*=rm/r; }
+  return [x,z];
+};
+
+function tick(){
+  requestAnimationFrame(tick);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  waterMat.uniforms.uTime.value = t;
+  bottomMat.uniforms.uTime.value = t;
+
+  for(const k of koi){
+    let sx=0, sz=0;
+    for(const o of koi){
+      if(o===k) continue;
+      const dx=k.x-o.x, dz=k.z-o.z, d2=dx*dx+dz*dz;
+      if(d2<7.5 && d2>1e-4){
+        const d=Math.sqrt(d2), f=(1-d/2.74);
+        sx+=dx/d*f; sz+=dz/d*f;
+      }
+    }
+    const rr=Math.hypot(k.x,k.z);
+    if(rr>POND_R-3.4){
+      const f=(rr-(POND_R-3.4))*0.55;
+      sx+=-k.x/rr*f; sz+=-k.z/rr*f;
+    }
+    k.turn += (Math.random()-0.5)*dt*3.0;
+    k.turn *= 0.985;
+    const wob = Math.sin(t*0.8+k.seed*7.0)*0.45 + k.turn;
+    const dirx = Math.cos(k.h) - Math.sin(k.h)*wob + sx*1.1;
+    const dirz = Math.sin(k.h) + Math.cos(k.h)*wob + sz*1.1;
+    let dh = Math.atan2(dirz,dirx) - k.h;
+    dh = Math.atan2(Math.sin(dh), Math.cos(dh));
+    k.h += dh*Math.min(1, dt*2.6);
+    const sp = k.speed*(0.85+0.15*Math.sin(t*1.3+k.seed*5.0));
+    k.x += Math.cos(k.h)*sp*dt;
+    k.z += Math.sin(k.h)*sp*dt;
+    [k.x,k.z] = clampR(k.x,k.z, POND_R-1.6);
+    k.g.position.set(k.x, k.base + Math.sin(t*0.8+k.seed*3.0)*0.06, k.z);
+    k.g.rotation.y = -k.h;
+    k.g.rotation.x = Math.sin(t*1.7+k.seed*4.0)*0.09;
+    k.g.rotation.z = Math.sin(t*1.1+k.seed*2.0)*0.05;
+    k.mat.uniforms.uTime.value = t;
+  }
+
+  for(const p of pads){
+    p.mesh.position.y = p.base + Math.sin(t*0.8+p.seed)*0.014;
+    p.mesh.rotation.y += Math.sin(t*0.3+p.seed)*0.0004;
+  }
+
+  const a = t*0.055 + 1.7;
+  const camR = 16.5 + Math.sin(t*0.04)*1.6;
+  camera.position.set(Math.cos(a)*camR, 10.6 + Math.sin(t*0.11)*0.7, Math.sin(a)*camR);
+  camera.lookAt(0, 0.4, 0);
+
+  renderer.render(scene, camera);
+}
+tick();
+
+addEventListener('resize', ()=>{
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

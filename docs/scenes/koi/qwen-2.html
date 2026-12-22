@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Koi Pond</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#9db9c4}
+  canvas{display:block}
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const TAU = Math.PI * 2;
+const rAt = a => 13.5 + 1.6*Math.sin(3*a + 1.0) + 0.9*Math.sin(5*a + 2.7);
+
+/* ---------- renderer / scene / camera ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9db9c4);
+scene.fog = new THREE.Fog(0x9db9c4, 45, 120);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.35;
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth/innerHeight, 0.1, 300);
+
+/* ---------- lights ---------- */
+const sun = new THREE.DirectionalLight(0xfff2dd, 2.6);
+sun.position.set(12, 24, 7);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -22; sun.shadow.camera.right = 22;
+sun.shadow.camera.top = 22;   sun.shadow.camera.bottom = -22;
+sun.shadow.camera.near = 2;   sun.shadow.camera.far = 60;
+sun.shadow.bias = -0.0006;
+scene.add(sun);
+scene.add(new THREE.HemisphereLight(0xbcd6e8, 0x3c4a30, 0.7));
+
+const uTime = { value: 0 };
+
+/* ---------- ground with pond hole ---------- */
+{
+  const g = new THREE.Shape();
+  g.absarc(0, 0, 90, 0, TAU);
+  const hole = new THREE.Path();
+  const N = 72;
+  for (let i = 0; i <= N; i++) {
+    const a = i / N * TAU, r = rAt(a) + 0.15;
+    const x = Math.cos(a)*r, y = Math.sin(a)*r;
+    if (i === 0) hole.moveTo(x, y); else hole.lineTo(x, y);
+  }
+  g.holes.push(hole);
+  const geo = new THREE.ShapeGeometry(g, 24);
+  geo.rotateX(-Math.PI/2);
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color:0x59763c, roughness:1 }));
+  m.position.y = 0.12;
+  m.receiveShadow = true;
+  scene.add(m);
+}
+
+/* ---------- pond wall ---------- */
+{
+  const N = 72, pos = [], idx = [];
+  for (let i = 0; i <= N; i++) {
+    const a = i / N * TAU, r = rAt(a) + 0.15;
+    pos.push(Math.cos(a)*r, 0.13, Math.sin(a)*r);
+    pos.push(Math.cos(a)*r*0.92, -1.44, Math.sin(a)*r*0.92);
+  }
+  for (let i = 0; i < N; i++) {
+    const a = i*2, b = i*2+1, c = i*2+2, d = i*2+3;
+    idx.push(a, b, c,  b, d, c);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color:0x46412f, roughness:1, side:THREE.DoubleSide }));
+  scene.add(m);
+}
+
+/* ---------- pond bottom with animated caustics ---------- */
+{
+  const mat = new THREE.MeshStandardMaterial({ color:0xc7b184, roughness:1 });
+  mat.onBeforeCompile = s => {
+    s.uniforms.uTime = uTime;
+    s.vertexShader = s.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;')
+      .replace('#include <fog_vertex>', '#include <fog_vertex>\nvWPos = (modelMatrix * vec4(transformed,1.0)).xyz;');
+    s.fragmentShader = s.fragmentShader
+      .replace('#include <common>', `#include <common>
+        varying vec3 vWPos; uniform float uTime;
+        float caus(vec2 p){
+          float t = uTime*0.9;
+          float v = sin(p.x*1.7+t) + sin(p.y*2.1-t*1.3) + sin((p.x+p.y)*1.3+t*0.7) + sin(length(p*1.1)-t*1.8);
+          v *= 0.25;
+          float c = pow(clamp(1.0-abs(v)*2.2, 0.0, 1.0), 6.0);
+          float w = sin(p.x*3.7-t*1.4)*sin(p.y*3.3+t*1.1);
+          return c*1.3 + pow(max(w,0.0),4.0)*0.35;
+        }`)
+      .replace('#include <dithering_fragment>', `#include <dithering_fragment>
+        float ang = atan(vWPos.z, vWPos.x);
+        float dd = length(vWPos.xz);
+        float rr = 13.5 + 1.6*sin(3.0*ang+1.0) + 0.9*sin(5.0*ang+2.7);
+        float edge = smoothstep(rr, rr-2.0, dd);
+        gl_FragColor.rgb *= mix(0.5, 1.0, smoothstep(rr-0.4, rr-3.2, dd));
+        gl_FragColor.rgb += caus(vWPos.xz) * edge * vec3(0.72, 0.82, 0.78);`);
+  };
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(38, 38), mat);
+  m.rotation.x = -Math.PI/2;
+  m.position.y = -1.42;
+  m.receiveShadow = true;
+  scene.add(m);
+}
+
+/* ---------- stones ---------- */
+{
+  const mat = new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.95 });
+  for (let i = 0; i < 52; i++) {
+    const a = Math.random()*TAU;
+    const rr = rAt(a);
+    const rad = rr - 0.5 + Math.random()*1.5;
+    const s = 0.35 + Math.random()*0.85;
+    const geo = new THREE.IcosahedronGeometry(s, 1);
+    const p = geo.attributes.position;
+    for (let v = 0; v < p.count; v++) {
+      p.setXYZ(v,
+        p.getX(v)*(0.85+Math.random()*0.3),
+        p.getY(v)*(0.85+Math.random()*0.3),
+        p.getZ(v)*(0.85+Math.random()*0.3));
+    }
+    geo.scale(1, 0.62, 1);
+    geo.computeVertexNormals();
+    const m = new THREE.Mesh(geo, mat.clone());
+    m.material.color.setHSL(0.08 + Math.random()*0.05, 0.06 + Math.random()*0.06, 0.38 + Math.random()*0.22);
+    m.position.set(Math.cos(a)*rad, 0.02 + Math.random()*0.12, Math.sin(a)*rad);
+    m.rotation.y = Math.random()*TAU;
+    m.castShadow = m.receiveShadow = true;
+    scene.add(m);
+  }
+}
+
+/* ---------- water ---------- */
+{
+  const waveGLSL = `
+    uniform float uTime;
+    float wsum(vec2 p){
+      float t = uTime;
+      float w = sin(p.x*1.4 + t*1.1)*0.30
+              + sin(p.y*1.8 - t*0.8 + sin(p.x*0.6 + t*0.4))*0.25
+              + sin((p.x+p.y)*1.0 + t*0.55)*0.30;
+      float d1 = length(p - vec2(4.0,-3.0));
+      w += sin(d1*3.0 - t*1.6)*0.35*exp(-d1*0.22);
+      float d2 = length(p - vec2(-5.0,4.5));
+      w += sin(d2*3.4 - t*1.9)*0.30*exp(-d2*0.22);
+      return w;
+    }`;
+  const waterMat = new THREE.ShaderMaterial({
+    uniforms: { uTime },
+    transparent: true,
+    depthWrite: false,
+    vertexShader: waveGLSL + `
+      varying vec3 vW;
+      void main(){
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        wp.y += wsum(wp.xz) * 0.035;
+        vW = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: waveGLSL + `
+      varying vec3 vW;
+      void main(){
+        float ang = atan(vW.z, vW.x);
+        float dd = length(vW.xz);
+        float rr = 13.5 + 1.6*sin(3.0*ang+1.0) + 0.9*sin(5.0*ang+2.7);
+        float edge = smoothstep(rr, rr-0.5, dd);
+        if (edge < 0.01) discard;
+        float e = 0.18;
+        float h0 = wsum(vW.xz);
+        float hx = wsum(vW.xz + vec2(e,0.0));
+        float hz = wsum(vW.xz + vec2(0.0,e));
+        vec3 n = normalize(vec3(-(hx-h0)/e*0.30, 1.0, -(hz-h0)/e*0.30));
+        vec3 V = normalize(cameraPosition - vW);
+        vec3 L = normalize(vec3(0.45, 0.8, 0.25));
+        float fres = pow(1.0 - clamp(dot(n,V), 0.0, 1.0), 3.0);
+        vec3 R = reflect(-L, n);
+        float spec = pow(max(dot(R,V), 0.0), 140.0);
+        vec3 deep = vec3(0.04, 0.20, 0.24);
+        vec3 shal = vec3(0.16, 0.42, 0.44);
+        vec3 sky  = vec3(0.65, 0.80, 0.90);
+        vec3 col = mix(deep, shal, clamp(h0*0.5+0.5, 0.0, 1.0)*0.5 + 0.25);
+        col = mix(col, sky, fres*0.55);
+        float glint = pow(max(h0, 0.0), 3.0)*0.25;
+        col += spec*vec3(1.2, 1.1, 0.9) + glint;
+        float alpha = edge*(0.42 + fres*0.40 + spec*0.5 + glint);
+        gl_FragColor = vec4(col, alpha);
+      }`
+  });
+  const geo = new THREE.PlaneGeometry(34, 34, 110, 110);
+  geo.rotateX(-Math.PI/2);
+  const m = new THREE.Mesh(geo, waterMat);
+  m.position.y = -0.02;
+  m.renderOrder = 2;
+  scene.add(m);
+}
+
+/* ---------- lily pads and flowers ---------- */
+const pads = [];
+{
+  const petGeo = new THREE.SphereGeometry(0.11, 8, 6).scale(1, 0.5, 1.7).translate(0, 0, 0.13);
+  function flower(){
+    const g = new THREE.Group();
+    const pm = new THREE.MeshStandardMaterial({ color:0xe88bb0, roughness:0.55 });
+    for (let i = 0; i < 9; i++) {
+      const p = new THREE.Mesh(petGeo, pm);
+      const a = i/9*TAU;
+      p.position.set(Math.cos(a)*0.14, 0.09, Math.sin(a)*0.14);
+      p.rotation.set(0, Math.PI/2 - a, 0);
+      p.rotateX(-0.55);
+      g.add(p);
+    }
+    const c = new THREE.Mesh(new THREE.SphereGeometry(0.09, 8, 6),
+      new THREE.MeshStandardMaterial({ color:0xf2d24b, roughness:0.6 }));
+    c.position.y = 0.12;
+    g.add(c);
+    return g;
+  }
+  for (let i = 0; i < 8; i++) {
+    const a = Math.random()*TAU;
+    const rad = 3 + Math.random()*(rAt(a) - 5.5);
+    const r = 0.55 + Math.random()*0.6;
+    const gap = 0.45;
+    const sh = new THREE.Shape();
+    sh.moveTo(0, 0);
+    sh.lineTo(Math.cos(gap)*r, Math.sin(gap)*r);
+    sh.absarc(0, 0, r, gap, TAU - gap, false);
+    sh.lineTo(0, 0);
+    const geo = new THREE.ShapeGeometry(sh, 20);
+    geo.rotateX(-Math.PI/2);
+    const p = geo.attributes.position;
+    for (let v = 0; v < p.count; v++) {
+      const d = Math.hypot(p.getX(v), p.getZ(v)) / r;
+      p.setY(v, d*d*0.09);
+    }
+    geo.computeVertexNormals();
+    const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+      color: new THREE.Color().setHSL(0.31 + Math.random()*0.04, 0.5, 0.26 + Math.random()*0.08),
+      roughness: 0.7
+    }));
+    m.position.set(Math.cos(a)*rad, 0.02, Math.sin(a)*rad);
+    m.rotation.y = Math.random()*TAU;
+    m.castShadow = m.receiveShadow = true;
+    scene.add(m);
+    pads.push({ m, wp: Math.random()*10, ws: 0.3 + Math.random()*0.4 });
+    if (i < 3) {
+      const fl = flower();
+      fl.position.set(m.position.x + 0.25, 0.05, m.position.z + 0.2);
+      scene.add(fl);
+      pads.push({ m: fl, wp: Math.random()*10, ws: 0.3 });
+    }
+  }
+}
+
+/* ---------- koi ---------- */
+function radii(t){
+  const tc = Math.max(t, 0);
+  const rb = (0.30 + 0.85*Math.pow(Math.sin(Math.PI*Math.pow(Math.min(tc,1), 0.85)), 1.1)) * (1 - 0.5*tc);
+  return { rx: 0.62*rb, ry: 0.95*rb };
+}
+function angWrap(a){ return Math.atan2(Math.sin(a), Math.cos(a)); }
+
+const koiMat = new THREE.MeshStandardMaterial({ vertexColors:true, roughness:0.45, metalness:0.05 });
+const finGeo = new THREE.SphereGeometry(0.5, 10, 8).scale(0.30, 0.05, 0.62).translate(0, 0, -0.5);
+
+const kois = [];
+function makeKoi(){
+  const L = 2.3 + Math.random()*1.1;
+  const Rb = 0.42 + Math.random()*0.16;
+  const off = Math.random()*20;
+  const thO = 0.15 + Math.random()*0.55;
+  const thB = 1.20 + Math.random()*0.50;
+
+  const NB = 26, TN = 8, A = 12;
+  const rings = [{ t:-0.07, cap:0.15 }];
+  for (let j = 0; j < NB; j++) rings.push({ t: j/(NB-1) });
+  for (let j = 1; j <= TN; j++) rings.push({ t: 1 + 0.34*j/TN });
+  const NR = rings.length;
+
+  const vt = new Float32Array(NR*A), vx = new Float32Array(NR*A), vz = new Float32Array(NR*A);
+  const vrx = new Float32Array(NR*A), vry = new Float32Array(NR*A);
+  const colors = new Float32Array(NR*A*3);
+  const posArr = new Float32Array(NR*A*3);
+  const idx = [];
+  const c = new THREE.Color();
+
+  for (let j = 0; j < NR; j++) {
+    const t = rings[j].t;
+    const base = radii(t);
+    for (let k = 0; k < A; k++) {
+      const i = j*A + k;
+      const a = k/A*TAU;
+      const sa = Math.sin(a), ca = Math.cos(a);
+      let rx = base.rx*Rb, ry = base.ry*Rb;
+      if (rings[j].cap) { rx *= rings[j].cap; ry *= rings[j].cap; }
+      if (t > 1) {
+        const u = (t-1)/0.34;
+        rx = (0.62*0.15*Rb) * (1 - 0.6*u) + 0.01;
+        ry = 0.15*0.95*Rb + u*0.62*Rb*(0.30 + 0.85*Math.abs(sa));
+      } else if (sa > 0.55 && t > 0.28 && t < 0.62 && !rings[j].cap) {
+        ry *= 1.35; rx *= 0.8;
+      }
+      vt[i] = t; vx[i] = ca; vz[i] = sa; vrx[i] = rx; vry[i] = ry;
+
+      if (t > 1) {
+        const n = Math.sin(a*2 + off + t*6.5);
+        c.setHSL(0.08, 0.25, 0.85);
+        if (n > 0.4) c.setHSL(0.055, 0.8, 0.6);
+        c.lerp(new THREE.Color(0xf2efe6), 0.35);
+      } else {
+        const n = Math.sin(a*2 + off + t*6.5)
+                + 0.6*Math.sin(a*3.5 - off*1.3 + t*11 + 1.7)
+                + 0.7*Math.sin(t*8 + off*1.9 + Math.sin(a*2)*1.2);
+        if (n > thB) c.setHSL(0.08, 0.2, 0.06);
+        else if (n > thO || (t < 0.06 && n > -0.5)) c.setHSL(0.055 + 0.02*Math.sin(off + t*5), 0.95, 0.5 + 0.07*Math.sin(t*13 + off));
+        else if (sa < -0.45) c.setHSL(0.1, 0.1, 0.93);
+        else c.setHSL(0.09, 0.12, 0.88);
+      }
+      colors[i*3] = c.r; colors[i*3+1] = c.g; colors[i*3+2] = c.b;
+    }
+  }
+  for (let j = 0; j < NR-1; j++)
+    for (let k = 0; k < A; k++) {
+      const a = j*A + k, b = j*A + (k+1)%A, cc = (j+1)*A + k, d = (j+1)*A + (k+1)%A;
+      idx.push(a, cc, b,  b, cc, d);
+    }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setIndex(idx);
+  const mesh = new THREE.Mesh(geo, koiMat);
+  mesh.castShadow = mesh.receiveShadow = true;
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+
+  const finMat = new THREE.MeshStandardMaterial({ color:0xf0e9da, roughness:0.6, side:THREE.DoubleSide });
+  const fins = [];
+  for (let s = 0; s < 2; s++) {
+    const f = new THREE.Mesh(finGeo, finMat);
+    f.rotation.order = 'YXZ';
+    f.castShadow = true;
+    scene.add(f);
+    fins.push(f);
+  }
+
+  const ang = Math.random()*TAU, rad = Math.random()*7;
+  kois.push({
+    mesh, geo, fins, vt, vx, vz, vrx, vry,
+    posAttr: geo.attributes.position,
+    L, finOff: radii(0.24).rx*Rb*0.9,
+    x: Math.cos(ang)*rad, z: Math.sin(ang)*rad,
+    y: -0.5, baseY: -(0.42 + Math.random()*0.35),
+    heading: Math.random()*TAU,
+    speed: 0.9 + Math.random()*0.7,
+    turnMax: 1.0 + Math.random()*0.6,
+    phase: Math.random()*TAU,
+    bend: 0.2,
+    wt: Math.random()*10, ws: 0.3 + Math.random()*0.5, wp: Math.random()*TAU,
+    sp: new Float32Array(18*3)
+  });
+}
+for (let i = 0; i < 8; i++) makeKoi();
+
+function updateKoi(f, dt, time){
+  /* steering */
+  f.wt += dt*f.ws;
+  let desired = f.heading + Math.sin(f.wt + f.wp)*0.35;
+  const ang = Math.atan2(f.z, f.x);
+  const d = Math.hypot(f.x, f.z);
+  const rb = rAt(ang) - 2.2;
+  if (d > rb) {
+    const toC = Math.atan2(-f.z, -f.x);
+    const k = Math.min(1, (d - rb)/2.0);
+    desired = f.heading + angWrap(toC - f.heading)*k;
+  }
+  for (const o of kois) {
+    if (o === f) continue;
+    const dx = f.x - o.x, dz = f.z - o.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 2.6 && dist > 0.001) {
+      const away = Math.atan2(dz, dx);
+      desired = f.heading + angWrap(desired - f.heading) + angWrap(away - desired)*0.9*(1 - dist/2.6);
+    }
+  }
+  const err = angWrap(desired - f.heading);
+  const turn = THREE.MathUtils.clamp(err, -f.turnMax*dt, f.turnMax*dt);
+  f.heading += turn;
+  f.x += Math.cos(f.heading)*f.speed*dt;
+  f.z += Math.sin(f.heading)*f.speed*dt;
+  const bendT = THREE.MathUtils.clamp(0.16 + Math.abs(turn)/dt*1.2, 0.16, 0.55);
+  f.bend += (bendT - f.bend)*Math.min(1, dt*4);
+  f.phase += dt*(3.2 + f.speed*3.2);
+  f.y = f.baseY + Math.sin(time*0.4 + f.wp)*0.15;
+
+  /* spine */
+  const NS = 18, sp = f.sp, L = f.L;
+  const ds = (L*1.34)/(NS-1);
+  let h = f.heading, x = f.x, z = f.z;
+  for (let i = 0; i < NS; i++) {
+    sp[i*3] = x; sp[i*3+1] = z; sp[i*3+2] = h;
+    const tt = i/(NS-1);
+    h += f.bend*Math.sin(f.phase - tt*4.6)*Math.pow(tt, 1.25);
+    x += Math.cos(h)*ds; z += Math.sin(h)*ds;
+  }
+
+  /* body vertices */
+  const pos = f.posAttr.array, n = f.vt.length;
+  for (let vi = 0; vi < n; vi++) {
+    let s = f.vt[vi]*(NS-1)/1.34;
+    if (s < 0) s = 0; else if (s > NS-1) s = NS-1;
+    const i0 = s|0, fr = s - i0, i1 = i0 < NS-1 ? i0+1 : i0;
+    const px = sp[i0*3]   + (sp[i1*3]   - sp[i0*3])*fr;
+    const pz = sp[i0*3+1] + (sp[i1*3+1] - sp[i0*3+1])*fr;
+    const hh = sp[i0*3+2] + (sp[i1*3+2] - sp[i0*3+2])*fr;
+    const ch = Math.cos(hh), sh = Math.sin(hh);
+    const ca = f.vx[vi]*f.vrx[vi], sa = f.vz[vi]*f.vry[vi];
+    pos[vi*3]   = px + sh*ca;
+    pos[vi*3+1] = f.y + sa;
+    pos[vi*3+2] = pz - ch*ca;
+  }
+  f.posAttr.needsUpdate = true;
+  f.geo.computeVertexNormals();
+
+  /* pectoral fins */
+  let s = 0.24*(NS-1)/1.34;
+  const i0 = s|0, fr = s - i0, i1 = i0+1;
+  const px = sp[i0*3]   + (sp[i1*3]   - sp[i0*3])*fr;
+  const pz = sp[i0*3+1] + (sp[i1*3+1] - sp[i0*3+1])*fr;
+  const hh = sp[i0*3+2] + (sp[i1*3+2] - sp[i0*3+2])*fr;
+  const ch = Math.cos(hh), sh = Math.sin(hh);
+  for (let si = 0; si < 2; si++) {
+    const side = si === 0 ? 1 : -1;
+    const fin = f.fins[si];
+    fin.position.set(px + sh*f.finOff*side, f.y - 0.04, pz - ch*f.finOff*side);
+    const fx = -ch + side*0.85*sh;
+    const fz = -sh - side*0.85*ch;
+    fin.rotation.y = Math.atan2(-fx, -fz);
+    fin.rotation.x = Math.sin(f.phase*1.4 + side)*0.4;
+  }
+}
+
+/* ---------- animate ---------- */
+const clock = new THREE.Clock();
+function frame(){
+  requestAnimationFrame(frame);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const time = clock.elapsedTime;
+  uTime.value = time;
+
+  for (const f of kois) updateKoi(f, dt, time);
+  for (const p of pads) {
+    p.m.position.y = (p.m.geometry ? 0.02 : 0.05) + Math.sin(time*p.ws + p.wp)*0.02;
+    p.m.rotation.y += dt*0.02*Math.sin(p.wp);
+  }
+
+  const ca = time*0.055;
+  const cr = 18 + Math.sin(time*0.043)*1.6;
+  const chh = 10.5 + Math.sin(time*0.07 + 2)*1.2;
+  camera.position.set(Math.cos(ca)*cr, chh, Math.sin(ca)*cr);
+  camera.lookAt(0, -0.6, 0);
+
+  renderer.render(scene, camera);
+}
+frame();
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+});
+</script>
+</body>
+</html>

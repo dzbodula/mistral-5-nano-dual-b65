@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Draws the README's charts from the result files: python3 charts.py (writes ../docs/img/*.svg, a light and a dark version of each)."""
+"""Draws the README's speed chart: python3 charts.py (writes ../docs/img/*.svg, a light and a dark version of each)."""
 
 import json
 import os
-import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE + "/agent")
-from summarize import rounds
 
 OUT = HERE + "/../docs/img"
 MODES = {
@@ -75,21 +72,6 @@ def main():
         "",
         digits=0,
         left=330,
-    )
-    got = rounds(HERE + "/results/agent.jsonl")
-    pair = ["mistral-note", "qwen-note"]
-    names = ["Mistral 5 Nano 95B, this engine", "Qwen4 35B, same cards"]
-    right = lambda suite, n: 100 * sum(j["score"] == 1 for r in got[suite, n] for j in r) / sum(len(r) for r in got[suite, n])
-    label = {"easy_a": "7 everyday jobs, set A", "easy_b": "7 everyday jobs, set B", "hard": "8 hard jobs"}
-    suites = [s for s in label if all((s, n) in got for n in pair)]
-    rs = min(len(got[s, n]) for s in suites for n in pair)
-    bars(
-        "agent-right",
-        "Coding jobs finished right",
-        f"share of jobs that pass every hidden check, {rs} round{'s' if rs > 1 else ''}",
-        [(label[s], [right(s, n) for n in pair]) for s in suites],
-        names,
-        "%",
     )
 
 

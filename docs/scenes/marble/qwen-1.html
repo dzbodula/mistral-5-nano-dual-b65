@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Marble Run</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#c9e2f0}
+  canvas{display:block}
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+/* ---------- renderer / scene / camera ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xc9e2f0);
+scene.fog = new THREE.Fog(0xc9e2f0, 55, 160);
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth/innerHeight, 0.1, 300);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.45;
+
+/* ---------- lights ---------- */
+scene.add(new THREE.HemisphereLight(0xdfeeff, 0x8a6a48, 0.55));
+const sun = new THREE.DirectionalLight(0xfff2dd, 2.1);
+sun.position.set(22, 32, 14);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left:-26, right:26, top:26, bottom:-26, near:5, far:90 });
+sun.shadow.bias = -0.0006;
+sun.target.position.set(2, 0, 6);
+scene.add(sun, sun.target);
+
+/* ---------- ground ---------- */
+const ground = new THREE.Mesh(
+  new THREE.CircleGeometry(90, 56),
+  new THREE.MeshStandardMaterial({ color:0x87a76f, roughness:1 })
+);
+ground.rotation.x = -Math.PI/2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+/* ---------- wood texture (made in code) ---------- */
+function woodTexture(){
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#a5713c'; g.fillRect(0,0,256,256);
+  for(let i=0;i<170;i++){
+    g.strokeStyle = `rgba(${(80+Math.random()*45)|0},${(50+Math.random()*32)|0},${(18+Math.random()*22)|0},${0.10+Math.random()*0.28})`;
+    g.lineWidth = 1 + Math.random()*3;
+    g.beginPath();
+    const y0 = Math.random()*256;
+    g.moveTo(0, y0);
+    for(let x=0;x<=256;x+=32) g.lineTo(x, y0 + Math.sin(x*0.05+i)*3 + (Math.random()-0.5)*4);
+    g.stroke();
+  }
+  const tx = new THREE.CanvasTexture(c);
+  tx.wrapS = tx.wrapT = THREE.RepeatWrapping;
+  tx.anisotropy = 8;
+  tx.colorSpace = THREE.SRGBColorSpace;
+  return tx;
+}
+
+/* ---------- the path: zigzag + spiral + runout + lift ---------- */
+const V = (x,y,z)=>new THREE.Vector3(x,y,z);
+const P0 = [];
+function addLine(a,b,n){
+  for(let i=0;i<n;i++){
+    const u=i/n;
+    P0.push(V(a[0]+(b[0]-a[0])*u, a[1]+(b[1]-a[1])*u, a[2]+(b[2]-a[2])*u));
+  }
+}
+
+// zigzag: three sloping chutes joined by hairpin turns
+addLine([-6,12,0],[6,10.2,0],12);                       // chute 0  (+X)
+for(let i=0;i<16;i++){                                  // hairpin at +X
+  const ph=-Math.PI/2+(i/16)*Math.PI, u=i/16;
+  P0.push(V(6+1.7*Math.cos(ph), 10.2-0.6*u, 1.7+1.7*Math.sin(ph)));
+}
+addLine([6,9.6,3.4],[-6,7.8,3.4],12);                   // chute 1  (-X)
+for(let i=0;i<16;i++){                                  // hairpin at -X
+  const ph=-Math.PI/2+(i/16)*Math.PI, u=i/16;
+  P0.push(V(-6-1.7*Math.cos(ph), 7.8-0.6*u, 5.1+1.7*Math.sin(ph)));
+}
+addLine([-6,7.2,6.8],[6,5.4,6.8],12);                   // chute 2  (+X)
+
+// spiral: 3 descending turns, entered tangentially
+P0.push(V(6,5.4,6.8));
+const SC = V(6,0,10.3), SR = 3.5, turns = 3, yTop = 5.4, yBot = 0.55;
+const th0 = 1.5*Math.PI, nS = 36*turns;
+for(let i=1;i<=nS;i++){
+  const th = th0 + (i/nS)*turns*2*Math.PI;
+  P0.push(V(SC.x+SR*Math.cos(th), yTop-(yTop-yBot)*(i/nS), SC.z+SR*Math.sin(th)));
+}
+
+// runout, then the long lift back up to the top
+P0.push(V(7.8,0.5,6.9), V(9.5,0.42,7.0), V(11.5,0.3,8.6));
+const LA=[11.5,0.3,8.6], LB=[-6.8,12.3,-1.6];
+for(let i=1;i<=2;i++){
+  const u=i/3;
+  P0.push(V(LA[0]+(LB[0]-LA[0])*u, LA[1]+(LB[1]-LA[1])*u, LA[2]+(LB[2]-LA[2])*u));
+}
+P0.push(V(LB[0],LB[1],LB[2]));                          // closed loop rejoins chute 0
+
+const curve = new THREE.CatmullRomCurve3(P0, true, 'centripetal');
+const M = 1500;
+const PP = curve.getPoints(M).slice(0, M);
+
+const cum = new Float64Array(M);
+let total = 0;
+for(let i=1;i<M;i++){ total += PP[i].distanceTo(PP[i-1]); cum[i]=total; }
+total += PP[0].distanceTo(PP[M-1]);
+
+function segLen(i,j){ return (j>i) ? cum[j]-cum[i] : total-cum[i]+cum[j]; }
+const dyds = new Float32Array(M);
+for(let i=0;i<M;i++){ const j=(i+1)%M; dyds[i]=(PP[j].y-PP[i].y)/segLen(i,j); }
+
+const TAN = [];
+for(let i=0;i<M;i++){
+  TAN.push(PP[(i+1)%M].clone().sub(PP[(i-1+M)%M]).normalize());
+}
+
+let sLiftStart = 0;
+{
+  let bi=0, bd=1e9;
+  for(let i=0;i<M;i++){ const d=PP[i].distanceToSquared(V(11.5,0.3,8.6)); if(d<bd){bd=d;bi=i;} }
+  sLiftStart = cum[bi];
+}
+const Lc = total - sLiftStart;
+
+const UP = V(0,1,0);
+function frameAt(s, o){
+  s = ((s%total)+total)%total;
+  const f = s/total*M, i0 = Math.floor(f), i = i0%M, j=(i+1)%M, a=f-i0;
+  o.p.lerpVectors(PP[i],PP[j],a);
+  o.T.lerpVectors(TAN[i],TAN[j],a).normalize();
+  o.S.crossVectors(o.T,UP);
+  if(o.S.lengthSq()<1e-8) o.S.set(1,0,0);
+  o.S.normalize();
+  o.N.crossVectors(o.S,o.T).normalize();
+}
+function slopeAt(s){
+  const f=s/total*M, i0=Math.floor(f), i=i0%M, j=(i+1)%M, a=f-i0;
+  return dyds[i]*(1-a)+dyds[j]*a;
+}
+
+/* ---------- track geometry (a wooden channel swept along the path) ---------- */
+const wIn=0.45, thick=0.14, wallH=0.42;
+const prof = [
+  [-wIn-thick, wallH],[-wIn, wallH],[-wIn,0],[wIn,0],[wIn, wallH],
+  [wIn+thick, wallH],[wIn+thick,-thick],[-wIn-thick,-thick]
+];
+{
+  const step=3, rings=Math.floor(M/step);
+  const pos = new Float32Array(rings*8*3);
+  const uv  = new Float32Array(rings*8*2);
+  const idx = [];
+  const fr = { p:new THREE.Vector3(), T:new THREE.Vector3(), S:new THREE.Vector3(), N:new THREE.Vector3() };
+  for(let r=0;r<rings;r++){
+    const i = r*step;
+    frameAt(i/M*total, fr);
+    for(let j=0;j<8;j++){
+      const k=(r*8+j)*3, k2=(r*8+j)*2;
+      pos[k]   = fr.p.x + fr.S.x*prof[j][0] + fr.N.x*prof[j][1];
+      pos[k+1] = fr.p.y + fr.S.y*prof[j][0] + fr.N.y*prof[j][1];
+      pos[k+2] = fr.p.z + fr.S.z*prof[j][0] + fr.N.z*prof[j][1];
+      uv[k2]   = cum[i]*0.3;
+      uv[k2+1] = j/8;
+    }
+  }
+  for(let r=0;r<rings;r++){
+    const r2=(r+1)%rings;
+    for(let j=0;j<8;j++){
+      const j2=(j+1)%8;
+      const a=r*8+j, b=r*8+j2, c=r2*8+j2, d=r2*8+j;
+      idx.push(a,b,c, a,c,d);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos,3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv,2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({
+    map: woodTexture(), roughness:0.72, metalness:0.0,
+    flatShading:true, side:THREE.DoubleSide
+  });
+  const track = new THREE.Mesh(geo, mat);
+  track.castShadow = track.receiveShadow = true;
+  scene.add(track);
+}
+
+/* ---------- support posts + central column ---------- */
+{
+  const list = [
+    [-6,0,11.85],[0,0,10.95],[7.7,1.7,9.75],
+    [0,3.4,8.55],[-7.7,5.1,7.35],[0,6.8,6.15],
+    [SC.x,SC.z,5.6]
+  ];
+  const fr = { p:new THREE.Vector3(), T:new THREE.Vector3(), S:new THREE.Vector3(), N:new THREE.Vector3() };
+  for(const f of [0.42,0.72]){
+    frameAt(sLiftStart+Lc*f, fr);
+    list.push([fr.p.x, fr.p.z, fr.p.y-0.16]);
+  }
+  const geo = new THREE.CylinderGeometry(1,1.35,1,10);
+  const mat = new THREE.MeshStandardMaterial({ color:0x7c5330, roughness:0.85, flatShading:true });
+  const inst = new THREE.InstancedMesh(geo, mat, list.length);
+  inst.castShadow = true;
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3();
+  list.forEach((c,k)=>{
+    const h = c[2];
+    const rad = (k===6) ? 0.42 : 0.17;
+    sc.set(rad,h,rad);
+    m.compose(V(c[0],h/2,c[1]), q, sc);
+    inst.setMatrixAt(k,m);
+  });
+  scene.add(inst);
+}
+
+/* ---------- lift cleats (moving slats) ---------- */
+const nC = 26;
+const cleats = new THREE.InstancedMesh(
+  new THREE.BoxGeometry(1.08,0.06,0.22),
+  new THREE.MeshStandardMaterial({ color:0x5b3d22, roughness:0.6 }),
+  nC
+);
+cleats.castShadow = true;
+scene.add(cleats);
+let cleatOff = 0;
+
+/* ---------- marbles ---------- */
+const MR = 0.3;
+const marbleGeo = new THREE.SphereGeometry(MR, 28, 20);
+const palette = [0xe23b3b,0x2f7fd6,0xf0b429,0x3fae5a,0x8a4fd0,0xe86fb0,0x2fbfa8,0xef7d3a,0x4455ee];
+const marbles = [];
+for(let i=0;i<9;i++){
+  const mesh = new THREE.Mesh(marbleGeo, new THREE.MeshStandardMaterial({
+    color:palette[i%palette.length], roughness:0.16, metalness:0.25
+  }));
+  mesh.castShadow = true;
+  scene.add(mesh);
+  marbles.push({ mesh, s: total*i/9 + Math.random()*2, v: 2 });
+}
+// a few loose marbles resting on the grass
+for(let i=0;i<4;i++){
+  const mesh = new THREE.Mesh(marbleGeo, new THREE.MeshStandardMaterial({
+    color:palette[(i+4)%palette.length], roughness:0.16, metalness:0.25
+  }));
+  mesh.position.set(-4+i*1.1, MR, 10.5 - i*0.9);
+  mesh.castShadow = true;
+  scene.add(mesh);
+}
+
+/* ---------- animation ---------- */
+const G = 16, FR = 0.42, LIFT = 3.4, VMIN = 0.5;
+const clock = new THREE.Clock();
+const fr  = { p:new THREE.Vector3(), T:new THREE.Vector3(), S:new THREE.Vector3(), N:new THREE.Vector3() };
+const fr2 = { p:new THREE.Vector3(), T:new THREE.Vector3(), S:new THREE.Vector3(), N:new THREE.Vector3() };
+const axis = new THREE.Vector3(), q = new THREE.Quaternion();
+const mm = new THREE.Matrix4();
+
+function update(dt){
+  // marbles
+  for(const m of marbles){
+    if(m.s >= sLiftStart){
+      m.v = LIFT;                                  // ride the lift
+    } else {
+      m.v += (-G*slopeAt(m.s) - FR*m.v)*dt;        // gravity along the track
+      if(m.v < VMIN) m.v = VMIN;
+    }
+    m.s += m.v*dt;
+    if(m.s >= total) m.s -= total;
+    frameAt(m.s, fr);
+    m.mesh.position.copy(fr.p).addScaledVector(fr.N, MR+0.02);
+    axis.crossVectors(fr.N, fr.T).normalize();
+    q.setFromAxisAngle(axis, m.v*dt/MR);
+    m.mesh.quaternion.premultiply(q);
+  }
+  // lift cleats
+  cleatOff = (cleatOff + LIFT*dt/Lc) % 1;
+  for(let k=0;k<nC;k++){
+    frameAt(sLiftStart + (((k/nC)+cleatOff)%1)*Lc, fr2);
+    mm.makeBasis(fr2.S, fr2.N, fr2.T);
+    mm.setPosition(
+      fr2.p.x + fr2.N.x*0.05,
+      fr2.p.y + fr2.N.y*0.05,
+      fr2.p.z + fr2.N.z*0.05
+    );
+    cleats.setMatrixAt(k, mm);
+  }
+  cleats.instanceMatrix.needsUpdate = true;
+}
+
+function cameraDrift(t){
+  const ang = t*0.06 + 0.9;
+  camera.position.set(
+    2 + Math.cos(ang)*27,
+    13 + Math.sin(t*0.11)*3.5,
+    6 + Math.sin(ang)*27
+  );
+  camera.lookAt(2, 4.5, 6);
+}
+cameraDrift(0);
+
+renderer.setAnimationLoop(()=>{
+  const t = clock.getElapsedTime();
+  const dt = Math.min(clock.getDelta() || 0.016, 0.05);
+  update(dt);
+  cameraDrift(t);
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', ()=>{
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

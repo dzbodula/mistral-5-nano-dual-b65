@@ -4,6 +4,36 @@ Everything here was measured on one machine on 21–22 December 2026: two Intel 
 DDR5-6000, Ubuntu 26.04 with kernel 7.0, compute runtime 26.44, Level Zero loader 1.34, oneAPI 2026.2. The build is the one in this repository. The raw results are in
 [bench/results](../bench/results).
 
+## three.js scenes
+
+**What is asked.** One request per scene, the same words for both models: [prompts.json](../bench/scenes/prompts.json). The answer is one HTML file that loads three.js and
+nothing else. There is no system prompt, no example, no second message and no repair; what the model wrote is what runs. Each scene is asked for three times. The
+[viewer](https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/) runs the pages side by side, and their source is in [docs/scenes](scenes).
+
+**Four of six scenes are shown.** Six were fixed and committed before the first run. Two were taken out of the front page, the viewer and the numbers below after the results were
+in: a lighthouse in a storm, because Qwen's first try at it crashed, and a neon city, because neither model's first try showed much. Mistral's other lighthouses and cities all ran, and so
+did Qwen's. The times and tokens of all 36 answers are in [bench/results/scenes.jsonl](../bench/results/scenes.jsonl).
+
+**Settings.** Each server's own defaults, which means high effort for Mistral and `xhigh` for Qwen, and one request at a time.
+
+**Two limits got in the way and were removed.** The first stop for endless answers was 60,000 tokens. It cut three of Mistral's first six answers in the middle of their planning, so it was
+raised to 120,000 for both. B-Line, Qwen's server, ends any thinking after 8,192 tokens by default, and that cut five of Qwen's first six answers, so the requests now lift
+it ([settings.json](../bench/scenes/settings.json)). The eight cut answers were asked for again, and every answer that had ended by itself was kept. No answer has reached a limit since.
+
+| | Mistral 5 Nano | Qwen4 35B |
+|---|---|---|
+| V8 engine: time and tokens of each try | 151 s, 39k; 211 s, 53k; 166 s, 41k | 116 s, 30k; 132 s, 33k (nothing shown); 62 s, 15k |
+| Koi pond: time and tokens of each try | 228 s, 60k; 199 s, 51k; 254 s, 61k | 93 s, 23k; 106 s, 26k; 78 s, 20k |
+| Marble run: time and tokens of each try | 220 s, 52k; 175 s, 45k; 221 s, 55k | 124 s, 30k; 130 s, 33k; 433 s, 114k |
+| Steam train: time and tokens of each try | 397 s, 97k; 261 s, 67k; 271 s, 68k | 85 s, 21k; 119 s, 30k (nothing shown); 95 s, 25k |
+
+**The two pages that show nothing** are both Qwen's: the second engine uses one name for a cylinder's firing angle and for its lamp, which turns all the light into invalid numbers, and
+the second train reads a colour from something undefined. "Shows a moving scene" is the only thing counted. It says nothing about how good a scene is or whether it has everything that
+was asked for: Qwen's second pond, for one, shows no fish.
+
+**How they were filmed.** `record.mjs` opens each page in Chrome, first in real time (errors, frames per second), then on a clock that it moves on by itself, so a heavy page is filmed as
+smoothly as a light one.
+
 ## Coding jobs
 
 **What is measured.** An agent harness ([DeepSeek Harness](https://www.npmjs.com/package/@deepseek-ai/dsh) 0.2.2-rc.1, unmodified, empty settings) gets a request and a small git
@@ -103,6 +133,9 @@ reasoning effort with a 131,072-token context, with the same harness, jobs, limi
 - Set A was used while tuning the engine and the note, so it flatters the result. Set B and the wording of its jobs were left alone, which is why it is also shown
   without the note. The hard jobs were used to find engine faults, and an earlier note was tried on them once.
 - Both models often work on `fast` until the limit, partly because they time the slow original first and wait for it. What is on disk at the limit is checked all the same.
+- Both models ran with a limit on their thinking. Mistral's was set on purpose (`--think-limit 600`). Qwen's is a default of B-Line's start script, 8,192 tokens, and went unnoticed
+  until after these results were first published: it cut 24 of Qwen's 518 answers in the hard jobs and none in the everyday ones. That happened in five of its seven misses, and in nine jobs that
+  it still got right.
 - Low effort is Mistral's best setting for these jobs. Qwen was also run once at its normal effort before the final rounds: 6 of 8 hard jobs in 1,504 s, against 6 of 8 in 1,392 s at low
   effort. Those runs used an earlier version of the kit.
 - One Mistral round of the hard jobs was thrown out and run again: a test program written by the model used up the machine's memory and the server shut itself

@@ -21,25 +21,39 @@ but other prompts and drivers ([how they compare](docs/benchmarks.md#speed)).
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/ladder-dark.svg"><img src="docs/img/ladder-light.svg" alt="Writing speed after each group of changes"></picture>
 
-## Does it get real work done?
+## Same prompt, two models
 
-Tokens per second say little about an agent. So the benchmark hands 22 coding jobs to a stock agent harness and lets it work until it says it is done: fix a
-bug, add a feature, rename something across a project, find the cause in a log, write a patch tool, speed up a slow report without changing its output.
-Hidden checks then decide. They were proven beforehand: each one refuses the untouched project and accepts a known right answer.
+Mistral 5 Nano and Qwen4 35B, on the same two cards, each asked once for the same [three.js](https://threejs.org) scenes: one request, one HTML file, no
+repairs. These are the **first tries** (an answer that a token limit had cut short was asked for again). Click one to run it.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/agent-right-dark.svg"><img src="docs/img/agent-right-light.svg" alt="Coding jobs finished right"></picture>
+| Mistral 5 Nano 95B, this engine | Qwen4 35B |
+|---|---|
+| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#v8/1"><img src="docs/img/scenes/v8-mistral-1.webp" width="400" alt="V8 engine by Mistral 5 Nano, first try"></a><br>V8 engine, 151 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#v8/1"><img src="docs/img/scenes/v8-qwen-1.webp" width="400" alt="V8 engine by Qwen4 35B, first try"></a><br>V8 engine, 116 s |
+| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#koi/1"><img src="docs/img/scenes/koi-mistral-1.webp" width="400" alt="Koi pond by Mistral 5 Nano, first try"></a><br>Koi pond, 228 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#koi/1"><img src="docs/img/scenes/koi-qwen-1.webp" width="400" alt="Koi pond by Qwen4 35B, first try"></a><br>Koi pond, 93 s |
+| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#marble/1"><img src="docs/img/scenes/marble-mistral-1.webp" width="400" alt="Marble run by Mistral 5 Nano, first try"></a><br>Marble run, 220 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#marble/1"><img src="docs/img/scenes/marble-qwen-1.webp" width="400" alt="Marble run by Qwen4 35B, first try"></a><br>Marble run, 124 s |
+| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#train/1"><img src="docs/img/scenes/train-mistral-1.webp" width="400" alt="Steam train by Mistral 5 Nano, first try"></a><br>Steam train, 397 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#train/1"><img src="docs/img/scenes/train-qwen-1.webp" width="400" alt="Steam train by Qwen4 35B, first try"></a><br>Steam train, 85 s |
 
-| Average time for all jobs of a set | Mistral 5 Nano 95B, this engine | Qwen4 35B, same cards |
+[**All three tries of every scene, running side by side**](https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/)
+
+| Over three tries of these four scenes | Mistral 5 Nano 95B, this engine | Qwen4 35B |
 |---|---|---|
-| Everyday, set A (7 jobs) | 99 s | 88 s |
-| Everyday, set B (7 jobs) | 43 s | 41 s |
-| Hard (8 jobs) | 966 s | 1,226 s |
+| Pages that show a moving scene | **12 of 12** | 10 of 12 |
+| Average time for a page | 230 s | **131 s** |
+| Tokens for a page, thinking included | 57,400 | 33,400 |
+| Writing speed | 250 tokens/s | 255 tokens/s |
 
-Everyday jobs are a draw, with Qwen slightly quicker. On the hard jobs Mistral needs a fifth less time, and each of its three rounds was faster than each of Qwen's.
-It got two more of the 24 right, which is too few to call it the better coder. Qwen's engine writes more tokens per second; Mistral gets there by writing 28% fewer of them and by
-never getting a tool call wrong: 0 of 1,605 calls were malformed, against 25 of 1,008.
+Both write equally fast here. Qwen writes a bit more than half as much to get there, so it is done in a bit more than half the time, and when its scenes work they can be the better ones; Mistral's all ran. Which
+look best is yours to judge: [how it was done](docs/benchmarks.md#threejs-scenes).
 
-Every job, round and caveat: [docs/benchmarks.md](docs/benchmarks.md).
+## Work that can be checked
+
+Looks can't be marked right or wrong, so a second benchmark hands 22 coding jobs to a stock agent harness and lets it work until it says it is done: fix a bug, find
+the cause in a log, write a patch tool, speed up a slow report without changing its output. Hidden checks then decide.
+
+At low effort, the quick setting, Mistral gets 19 of the 24 hard ones right in 16 minutes a round and Qwen 17 in 20 minutes, which is too close to call one the better
+coder. The everyday ones are a draw, with Qwen slightly quicker. Mistral never got a tool call wrong: 0 of 1,605 were malformed, against 25 of 1,008.
+
+Every job, round and caveat: [docs/benchmarks.md](docs/benchmarks.md#coding-jobs).
 
 ## How it works, in short
 

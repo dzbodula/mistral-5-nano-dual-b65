@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { margin: 0; overflow: hidden; background: #000; }
+    canvas { display: block; }
+  </style>
+  <script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from 'three';
+
+    // --- Scene setup ---
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x1a1a2e);
+    scene.fog = new THREE.Fog(0x1a1a2e, 25, 60);
+
+    const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(22, 12, 22);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    // --- Lights ---
+    const ambient = new THREE.AmbientLight(0xffffff, 0.5);
+    scene.add(ambient);
+
+    const dirLight = new THREE.DirectionalLight(0xfff0e0, 1.5);
+    dirLight.position.set(15, 25, 10);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.width = 2048;
+    dirLight.shadow.mapSize.height = 2048;
+    dirLight.shadow.camera.near = 1;
+    dirLight.shadow.camera.far = 60;
+    dirLight.shadow.camera.left = -25;
+    dirLight.shadow.camera.right = 25;
+    dirLight.shadow.camera.top = 25;
+    dirLight.shadow.camera.bottom = -25;
+    scene.add(dirLight);
+
+    const fillLight = new THREE.DirectionalLight(0x8899ff, 0.4);
+    fillLight.position.set(-10, 10, -15);
+    scene.add(fillLight);
+
+    // --- Ground ---
+    const groundGeo = new THREE.CircleGeometry(30, 64);
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0x2a2a3e, roughness: 0.9, metalness: 0.1 });
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = -1.5;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    // --- Materials ---
+    const woodMat = new THREE.MeshStandardMaterial({ color: 0x8B5A2B, roughness: 0.7, metalness: 0.05 });
+    const railMat = new THREE.MeshStandardMaterial({ color: 0x6B3E1A, roughness: 0.6, metalness: 0.05 });
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x5C3A1E, roughness: 0.8, metalness: 0.05 });
+    const marbleColors = [0xff4444, 0x44ff44, 0x4444ff, 0xffff44, 0xff44ff, 0x44ffff, 0xff8844, 0x8844ff];
+
+    const up = new THREE.Vector3(0, 1, 0);
+
+    // --- Helper ---
+    function smoothstep(t) {
+      return t * t * (3 - 2 * t);
+    }
+
+    // --- Key points ---
+    const A = new THREE.Vector3(-5, 9, -4);
+    const B = new THREE.Vector3(-3, 3.5, 0);
+
+    // --- Lift parameters ---
+    const liftCenter = { x: 6, z: 6 };
+    const liftRadius = 1.5;
+    const liftYStart = 0.2;
+    const liftYEnd = 9.8;
+    const thetaStartLift = -0.688;
+    const thetaEndLift = 2.409;
+    const totalAngleLift = (thetaEndLift - thetaStartLift + 4 * Math.PI);
+
+    const F = new THREE.Vector3(
+      liftCenter.x + liftRadius * Math.cos(thetaStartLift),
+      liftYStart,
+      liftCenter.z + liftRadius * Math.sin(thetaStartLift)
+    );
+    const G = new THREE.Vector3(
+      liftCenter.x + liftRadius * Math.cos(thetaEndLift),
+      liftYEnd,
+      liftCenter.z + liftRadius * Math.sin(thetaEndLift)
+    );
+
+    // --- Build full control points for a single closed curve ---
+    const points = [];
+    points.push(A.clone());
+
+    // Zigzag
+    const zigzagPts = [
+      new THREE.Vector3(5, 7.5, -4),
+      new THREE.Vector3(5, 7.2, -2),
+      new THREE.Vector3(-5, 5.5, -2),
+      new THREE.Vector3(-5, 5.2, 0),
+      new THREE.Vector3(5, 4.0, 0),
+      new THREE.Vector3(5, 3.7, 2),
+      new THREE.Vector3(-3, 3.6, 2),
+      B.clone()
+    ];
+    for (const p of zigzagPts) points.push(p);
+
+    // Spiral
+    const spiralCenter = { x: 0, z: 0 };
+    const spiralRadius = 3;
+    const spiralYStart = 3.5;
+    const spiralYEnd = 0.5;
+    const spiralThetaStart = Math.PI;
+    const spiralThetaEnd = Math.PI + 5 * Math.PI; // 2.5 turns
+    const spiralSamples = 50;
+    for (let i = 1; i <= spiralSamples; i++) {
+      const t = i / spiralSamples;
+      const theta = spiralThetaStart + (spiralThetaEnd - spiralThetaStart) * t;
+      const y = spiralYStart + (spiralYEnd - spiralYStart) * t;
+      const x = spiralCenter.x + spiralRadius * Math.cos(theta);
+      const z = spiralCenter.z + spiralRadius * Math.sin(theta);
+      points.push(new THREE.Vector3(x, y, z));
+    }
+
+    // Bottom connector
+    const bottomPts = [
+      new THREE.Vector3(3.5, 0.4, 1.5),
+      new THREE.Vector3(4.5, 0.3, 3.0),
+      new THREE.Vector3(5.5, 0.25, 4.0),
+      F.clone()
+    ];
+    for (const p of bottomPts) points.push(p);
+
+    // Lift
+    const liftSamples = 60;
+    for (let i = 1; i <= liftSamples; i++) {
+      const t = i / liftSamples;
+      const theta = thetaStartLift + totalAngleLift * t;
+      const y = liftYStart + (liftYEnd - liftYStart) * smoothstep(t);
+      const x = liftCenter.x + liftRadius * Math.cos(theta);
+      const z = liftCenter.z + liftRadius * Math.sin(theta);
+      points.push(new THREE.Vector3(x, y, z));
+    }
+
+    // Top connector
+    const topPts = [
+      new THREE.Vector3(2, 9.6, 4),
+      new THREE.Vector3(0, 9.4, 0),
+      new THREE.Vector3(-3, 9.2, -2)
+    ];
+    for (const p of topPts) points.push(p);
+
+    // --- Main curve ---
+    const curve = new THREE.CatmullRomCurve3(points, true, 'centripetal');
+    curve.arcLengthDivisions = 2000;
+    const totalLength = curve.getLength();
+
+    // --- Track base ---
+    function buildTrack(curve, width, thickness, samples) {
+      const vertices = [];
+      const indices = [];
+      const tempS = new THREE.Vector3();
+      const tempN = new THREE.Vector3();
+
+      for (let i = 0; i < samples; i++) {
+        const u = i / samples;
+        const P = curve.getPointAt(u);
+        const T = curve.getTangentAt(u);
+
+        tempS.crossVectors(T, up);
+        if (tempS.lengthSq() < 1e-6) tempS.set(1, 0, 0);
+        else tempS.normalize();
+        tempN.crossVectors(tempS, T).normalize();
+
+        const halfW = width / 2;
+        const topL = P.clone().addScaledVector(tempS, -halfW);
+        const topR = P.clone().addScaledVector(tempS, halfW);
+        const botL = topL.clone().addScaledVector(tempN, -thickness);
+        const botR = topR.clone().addScaledVector(tempN, -thickness);
+
+        vertices.push(topL.x, topL.y, topL.z);
+        vertices.push(topR.x, topR.y, topR.z);
+        vertices.push(botL.x, botL.y, botL.z);
+        vertices.push(botR.x, botR.y, botR.z);
+      }
+
+      for (let i = 0; i < samples; i++) {
+        const next = (i + 1) % samples;
+        const a = i * 4;
+        const b = next * 4;
+
+        // top
+        indices.push(a, a + 1, b + 1);
+        indices.push(a, b + 1, b);
+        // bottom
+        indices.push(a + 2, b + 2, b + 3);
+        indices.push(a + 2, b + 3, a + 3);
+        // left
+        indices.push(a, b, b + 2);
+        indices.push(a, b + 2, a + 2);
+        // right
+        indices.push(a + 1, a + 3, b + 3);
+        indices.push(a + 1, b + 3, b + 1);
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+      geo.setIndex(indices);
+      geo.computeVertexNormals();
+      return geo;
+    }
+
+    const trackWidth = 1.2;
+    const trackThickness = 0.15;
+    const trackSamples = 800;
+    const trackGeo = buildTrack(curve, trackWidth, trackThickness, trackSamples);
+    const trackMesh = new THREE.Mesh(trackGeo, woodMat);
+    trackMesh.castShadow = true;
+    trackMesh.receiveShadow = true;
+    scene.add(trackMesh);
+
+    // --- Rails ---
+    function buildRails(curve, width, railRadius, railHeight, samples) {
+      const railMeshes = [];
+      for (const side of [-1, 1]) {
+        const railPoints = [];
+        for (let i = 0; i < samples; i++) {
+          const u = i / samples;
+          const P = curve.getPointAt(u);
+          const T = curve.getTangentAt(u);
+          const S = new THREE.Vector3().crossVectors(T, up);
+          if (S.lengthSq() < 1e-6) S.set(1, 0, 0);
+          else S.normalize();
+          const N = new THREE.Vector3().crossVectors(S, T).normalize();
+          const offset = side * (width / 2 - railRadius);
+          const point = P.clone().addScaledVector(S, offset).addScaledVector(N, railHeight);
+          railPoints.push(point);
+        }
+        const railCurve = new THREE.CatmullRomCurve3(railPoints, true, 'centripetal');
+        const railGeo = new THREE.TubeGeometry(railCurve, samples, railRadius, 8, true);
+        const railMesh = new THREE.Mesh(railGeo, railMat);
+        railMesh.castShadow = true;
+        railMesh.receiveShadow = true;
+        railMeshes.push(railMesh);
+      }
+      return railMeshes;
+    }
+
+    const railRadius = 0.08;
+    const railHeight = 0.2;
+    const railSamples = 800;
+    const rails = buildRails(curve, trackWidth, railRadius, railHeight, railSamples);
+    for (const rail of rails) scene.add(rail);
+
+    // --- Poles and supports ---
+    function addPole(x, z, yBottom, yTop, radius) {
+      const height = yTop - yBottom;
+      const geo = new THREE.CylinderGeometry(radius, radius, height, 12);
+      const mesh = new THREE.Mesh(geo, poleMat);
+      mesh.position.set(x, (yBottom + yTop) / 2, z);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      scene.add(mesh);
+    }
+
+    addPole(0, 0, -1.5, 4.0, 0.35);      // spiral center
+    addPole(6, 6, -1.5, 10.0, 0.45);     // lift center
+    addPole(5, -4, -1.5, 7.3, 0.15);     // zigzag supports
+    addPole(-5, -2, -1.5, 5.3, 0.15);
+    addPole(5, 0, -1.5, 3.8, 0.15);
+    addPole(-3, 2, -1.5, 3.4, 0.15);
+
+    // --- Rotating screw for the lift ---
+    const screwPoints = [];
+    const screwTurns = 5;
+    const screwSamples = 200;
+    for (let i = 0; i <= screwSamples; i++) {
+      const t = i / screwSamples;
+      const angle = t * screwTurns * Math.PI * 2;
+      const y = 0.2 + t * (9.8 - 0.2);
+      const x = 0.8 * Math.cos(angle);
+      const z = 0.8 * Math.sin(angle);
+      screwPoints.push(new THREE.Vector3(x, y, z));
+    }
+    const screwCurve = new THREE.CatmullRomCurve3(screwPoints, false, 'centripetal');
+    const screwGeo = new THREE.TubeGeometry(screwCurve, screwSamples, 0.1, 6, false);
+    const screwMat = new THREE.MeshStandardMaterial({ color: 0xaaaaaa, metalness: 0.8, roughness: 0.3 });
+    const screwMesh = new THREE.Mesh(screwGeo, screwMat);
+    screwMesh.position.set(6, 0, 6);
+    screwMesh.castShadow = true;
+    scene.add(screwMesh);
+
+    // --- Marbles ---
+    const numMarbles = 8;
+    const marbleRadius = 0.2;
+    const marbles = [];
+    const marbleGroup = new THREE.Group();
+    scene.add(marbleGroup);
+
+    for (let i = 0; i < numMarbles; i++) {
+      const color = marbleColors[i % marbleColors.length];
+      const mat = new THREE.MeshStandardMaterial({
+        color: color,
+        metalness: 0.6,
+        roughness: 0.2,
+        emissive: new THREE.Color(color).multiplyScalar(0.1)
+      });
+      const geo = new THREE.SphereGeometry(marbleRadius, 24, 24);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      marbleGroup.add(mesh);
+
+      marbles.push({
+        mesh: mesh,
+        s: (i / numMarbles) * totalLength,
+        v: 2.0
+      });
+    }
+
+    // --- Physics constants ---
+    const gravity = 9.8;
+    const friction = 0.6;
+    const minSpeed = 0.8;
+    const liftSpeed = 3.5;
+
+    // --- Animation ---
+    const clock = new THREE.Clock();
+    let cameraAngle = 0;
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+
+      // Update marbles
+      for (const marble of marbles) {
+        let u = marble.s / totalLength;
+        const P = curve.getPointAt(u);
+        const T = curve.getTangentAt(u);
+
+        // Detect if on the lift
+        const dx = P.x - 6;
+        const dz = P.z - 6;
+        const dist = Math.sqrt(dx * dx + dz * dz);
+        const onLift = dist > 1.0 && dist < 2.0 && P.y > 0.1 && P.y < 9.9 && T.y > -0.1;
+
+        if (onLift) {
+          marble.v = liftSpeed;
+        } else {
+          const accel = -gravity * T.y - friction * marble.v;
+          marble.v += accel * dt;
+          if (marble.v < minSpeed) marble.v = minSpeed;
+        }
+
+        marble.s += marble.v * dt;
+        if (marble.s >= totalLength) marble.s -= totalLength;
+        if (marble.s < 0) marble.s += totalLength;
+
+        // Position marble on track
+        u = marble.s / totalLength;
+        const pos = curve.getPointAt(u);
+        const tan = curve.getTangentAt(u);
+        const side = new THREE.Vector3().crossVectors(tan, up);
+        if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+        else side.normalize();
+        const normal = new THREE.Vector3().crossVectors(side, tan).normalize();
+        marble.mesh.position.copy(pos).addScaledVector(normal, marbleRadius + 0.01);
+      }
+
+      // Rotate screw
+      screwMesh.rotation.y += dt * 2.0;
+
+      // Camera drift
+      cameraAngle += dt * 0.15;
+      const radius = 22;
+      camera.position.x = radius * Math.cos(cameraAngle);
+      camera.position.z = radius * Math.sin(cameraAngle);
+      camera.position.y = 11 + 2 * Math.sin(cameraAngle * 0.7);
+      camera.lookAt(0, 4, 0);
+
+      renderer.render(scene, camera);
+    }
+
+    animate();
+
+    // --- Resize ---
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
