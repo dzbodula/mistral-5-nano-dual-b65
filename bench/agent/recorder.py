@@ -18,6 +18,7 @@ ap.add_argument("--out", required=True)
 ap.add_argument("--effort", default="")
 ap.add_argument("--effort-style", choices=["field", "template"], default="field")
 ap.add_argument("--note")
+ap.add_argument("--extra", type=json.loads, default={}, help="JSON fields added to every request that does not have them")
 o = ap.parse_args()
 UP = urllib.parse.urlparse(o.url)
 NOTE = open(o.note).read().strip() if o.note else ""
@@ -31,6 +32,7 @@ def adjusted(body):
             b["reasoning_effort"] = o.effort
         else:
             b["chat_template_kwargs"] = {"reasoning_effort": o.effort, "enable_thinking": True}
+    b = {**o.extra, **b}
     first = b["messages"][0]
     if NOTE and b.get("tools") and first["role"] == "system" and isinstance(first["content"], str):
         first["content"] += "\n\n" + NOTE

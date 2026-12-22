@@ -118,7 +118,7 @@ def usage_of(rows):
 
 def harness_patch(o, port):
     """Harness settings: one provider (the recorder), no tools that depend on anything outside the harness."""
-    model = {"id": o.model, "name": o.model, "contextWindow": o.context, "maxTokens": 32768, "reasoning": True, "input": ["text"]}
+    model = {"id": o.model, "name": o.model, "contextWindow": o.context, "maxTokens": o.max_tokens, "reasoning": True, "input": ["text"]}
     provider = {
         "displayName": o.name,
         "apiKeyEnv": "AGENT_BENCH_KEY",
@@ -216,6 +216,8 @@ def main():
         default="field",
         help="field: reasoning_effort; template: chat_template_kwargs",
     )
+    ap.add_argument("--max-tokens", type=int, default=32768, help="longest single answer, thinking included")
+    ap.add_argument("--extra", default="{}", help="JSON fields added to every request, such as a server's own thinking limit")
     ap.add_argument(
         "--note",
         nargs="?",
@@ -227,6 +229,7 @@ def main():
     ap.add_argument("--out", default="results.jsonl")
     ap.add_argument("--keep", help="folder that keeps the repositories and recordings")
     o = ap.parse_args()
+    json.loads(o.extra)
     if not shutil.which("dsh"):
         sys.exit("the harness is missing: npm i -g @deepseek-ai/dsh")
     common.MEMORY = int(o.memory_gb * 2**30)
@@ -256,6 +259,8 @@ def main():
             o.effort,
             "--effort-style",
             o.effort_style,
+            "--extra",
+            o.extra,
         ]
         rec = subprocess.Popen(cmd + (["--note", o.note] if o.note else []))
         time.sleep(0.5)

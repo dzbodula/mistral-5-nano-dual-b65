@@ -1,0 +1,4 @@
+{
+  "mistral": {},
+  "qwen": {"thinking_token_budget": -1}
+}
