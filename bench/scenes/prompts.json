@@ -1,0 +1,25 @@
+{
+  "rules": [
+    "Write one complete HTML file with a three.js scene that fills the window. The scene:",
+    "",
+    "{scene}",
+    "",
+    "Build everything from code: no images, fonts, models or other files. Three.js r187 and its add-ons are loaded with this import map, which goes into the page exactly like this; nothing else may be loaded:",
+    "",
+    "<script type=\"importmap\">",
+    "{\"imports\": {\"three\": \"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js\", \"three/addons/\": \"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/\"}}",
+    "</script>",
+    "",
+    "The scene starts by itself, and the camera drifts slowly round it so that it can be seen from several sides without anyone touching the mouse. It keeps filling the window when the window changes size. Put no text or controls on the page.",
+    "",
+    "Answer with the HTML file only."
+  ],
+  "scenes": {
+    "v8": "A running V8 engine, cut open so that the inside shows: a turning crankshaft, two banks of four cylinders at 90 degrees, eight pistons and connecting rods that stay attached to the crankshaft as it turns, valves that open and close, and a glow in each cylinder as it fires.",
+    "koi": "A koi pond seen from above at an angle: koi with orange, white and black patches whose bodies bend as they swim and who steer round each other, clear water with ripples and moving light on the bottom, lily pads, and stones along the edge.",
+    "marble": "A wooden marble run: marbles roll down a zigzag of sloping rails and then a spiral, faster where it is steeper and always touching the track, and a lift carries them back to the top.",
+    "lighthouse": "A lighthouse on a rocky cliff in a storm at night: high moving waves, rain, a beam of light that sweeps round through the rain, and lightning now and then.",
+    "city": "A neon city street at night in the rain: tall buildings with lit windows and glowing signs, a wet road that reflects them, and flying cars passing between the buildings.",
+    "train": "A small steam train that runs round a loop of track on a low-poly island: a tunnel, a bridge over water, trees, a station, smoke from the chimney, and wheels that turn as fast as the train moves."
+  }
+}
