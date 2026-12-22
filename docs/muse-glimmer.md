@@ -44,8 +44,25 @@ multiplications of one step:
 | this folder's kernel | 14.05 ms | 17.9 ms | 14.1 ms |
 
 The driver decides at start, by sharing one 64 KB buffer between the cards. `keepcomp.so` is loaded into the server only and makes that one attempt fail. Nothing on the system changes.
-**It is only safe for programs that allocate the memory the other card reads as uncompressed.** B-Line does; other engines may not, and would exchange garbage.
-Any program that runs one model over two of these cards may be losing speed to this without showing it. With one card per process it doesn't happen.
+With one card per process the driver doesn't do this, so nothing is needed there.
+
+> [!WARNING]
+> **Don't load `keepcomp.so` into another program, or use it for another model, without checking the code.** It is only safe if all the memory that the other card reads or writes is allocated uncompressed.
+> Otherwise the cards can exchange garbage, or a card can fail. B-Line does it right for Muse Glimmer, **but not for Qwen4**: there it copies prompt data straight into the other card's ordinary memory.
+> With `keepcomp.so` loaded, one card's copy engine failed on the first prompt of 2,000 tokens and the server hung. (Tested on a B-Line copy from 8 December 2026. Version 1.4.5 still makes these copies.)
+
+**It doesn't make every model faster.** On Qwen4 35B it brought nothing. For that test only the weights stayed compressed and everything else was forced uncompressed, which is safe: 22,289 word probabilities
+and six answers came out identical, without card errors. Writing varies more between two runs of the same version than between the versions, a step takes 2 % longer, and reading is the same to within 1 %:
+
+| Qwen4 35B in 8 bits, two runs each | As it is | Weights compressed* |
+|---|---|---|
+| Writing, median of 30 answers | 226 and 235 tok/s | 232 and 239 tok/s |
+| Time per step | 9.4 and 9.4 ms | 9.6 and 9.6 ms |
+| Reading a prompt of 32,000 tokens | 7,943 and 7,986 tok/s | 7,936 and 7,919 tok/s |
+
+\* First run: only the experts' weights, 30 of the 33 GB. Second run: all of them.
+
+Other programs that run one model over two of these cards may be losing speed to the driver's rule too. Measure it before you count on it.
 
 **2. A kernel for 20 cores.** A step is one pass over 6.3 GB of 4-bit weights per card, and the B65 reads them with fewer cores than the B70. The new kernel
 (`qat_fast_esimd.hpp`) gives each thread one run of columns, keeps two blocks of weights on their way while it computes, and folds the zero-point correction into the same pass, where oneDNN needs a second one.
