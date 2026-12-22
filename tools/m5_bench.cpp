@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     std::string model, jobs, out, score, ref_write, ref_read;
     int score_m = 4, samp_n = 0;
     bool score_wide = false, both = false;
-    std::string wide_check, reuse_check;
+    std::string wide_check, reuse_check, turns_check;
     float samp_t = 1.f;
     nemo::EngineOptions opt;
     opt.tp = true;
@@ -40,6 +40,7 @@ int main(int argc, char** argv) {
         else if (a == "--score-m") score_m = std::stoi(next());
         else if (a == "--wide-check") wide_check = next();
         else if (a == "--reuse-check") reuse_check = next();
+        else if (a == "--turns-check") turns_check = next();
         else if (a == "--both") both = true;
         else if (a == "--score-wide") score_wide = true, score_m = 512;
         else if (a == "--ref-write") ref_write = next();
@@ -112,6 +113,38 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                 }
             }
+        }
+
+        if (!turns_check.empty()) {  // several conversations taking turns (shared start, forks, an unrelated short one), each answer against a fresh reading
+            std::ifstream f(turns_check);
+            std::string line; std::vector<std::vector<int32_t>> doc;
+            while (std::getline(f, line)) { std::istringstream is(line); std::string name; is >> name; std::vector<int32_t> ids; for (int32_t t; is >> t;) ids.push_back(t); doc.push_back(ids); }
+            std::vector<int32_t> all; for (auto& d : doc) all.insert(all.end(), d.begin(), d.end());
+            const size_t S = std::min<size_t>(3700, all.size() / 4); std::mt19937 rng(5);
+            const std::vector<int32_t> sys(all.begin(), all.begin() + long(S));
+            const size_t C = 5; std::vector<std::vector<int32_t>> conv(C, sys);
+            conv[4] = std::vector<int32_t>(all.rbegin(), all.rbegin() + 200);  // unrelated, like dan's title request
+            struct Rec { std::vector<int32_t> prompt; std::vector<float> L; int kept; }; std::vector<Rec> recs; double t_turns = 0; size_t rows = 0, kept_rows = 0;
+            for (int turn = 0; turn < 26; ++turn) {
+                const size_t c = turn < 5 ? size_t(turn) : rng() % C; auto& h = conv[c];
+                const size_t add = c == 4 ? 20 : 100 + rng() % 1500, off = rng() % (all.size() - add);
+                if (turn % 9 == 8 && h.size() > S + 300) h[h.size() * 2 / 3] = 1234;  // an edit in the middle, like dropped tool output
+                h.insert(h.end(), all.begin() + long(off), all.begin() + long(off + add));
+                Rec r; r.prompt = h; const double t0 = now_s(); r.kept = eng.begin(h, int(S)); int32_t tn = eng.prefill(std::vector<int32_t>(h.begin() + r.kept, h.end()), &r.L); t_turns += now_s() - t0; rows += h.size(); kept_rows += size_t(r.kept);
+                std::vector<int32_t> gen{tn}, last; while (gen.size() < 30) { last = eng.spec_round(gen.back()); gen.insert(gen.end(), last.begin(), last.end()); }
+                gen.resize(gen.size() - last.size() + 1); eng.end(std::max(0, int(last.size()) - 2)); h.insert(h.end(), gen.begin(), gen.end()); recs.push_back(std::move(r));
+            }
+            double worst = 0, sum = 0; int same = 0; double t_fresh = 0;
+            for (size_t i = 0; i < recs.size(); ++i) {
+                std::vector<float> A; const auto& B = recs[i].L; const double t0 = now_s(); eng.reset(); eng.prefill(recs[i].prompt, &A); t_fresh += now_s() - t0;
+                const float ma = *std::max_element(A.begin(), A.end()), mb = *std::max_element(B.begin(), B.end()); double Za = 0, Zb = 0, kl = 0;
+                for (size_t j = 0; j < A.size(); ++j) Za += std::exp(double(A[j] - ma)), Zb += std::exp(double(B[j] - mb));
+                for (size_t j = 0; j < A.size(); ++j) { const double la = A[j] - ma - std::log(Za), lb = B[j] - mb - std::log(Zb); if (la > -27.0) kl += std::exp(la) * (la - lb); }
+                worst = std::max(worst, kl); sum += kl; same += std::max_element(A.begin(), A.end()) - A.begin() == std::max_element(B.begin(), B.end()) - B.begin();
+                if (kl > 0.02) std::printf("turn %zu: prompt %zu kept %d KL %.4f\n", i, recs[i].prompt.size(), recs[i].kept, kl);
+            }
+            std::printf("TURNS %zu over %zu conversations: %zu prompt tokens, %.0f%% kept, %.2f s against %.2f s fresh; KL mean %.5f worst %.5f, same next token %d\n", recs.size(), C, rows, 100.0 * double(kept_rows) / double(rows), t_turns, t_fresh, sum / double(recs.size()), worst, same);
+            std::fflush(stdout);
         }
 
         if (!wide_check.empty()) {  // every position of each passage through the small steps and through one prompt chunk

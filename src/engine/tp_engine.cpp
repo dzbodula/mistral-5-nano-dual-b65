@@ -407,14 +407,30 @@ struct TpEngine::Impl {
     void flush_gdp();
     // Saved recurrent states along the current conversation, in pinned host memory (the attention cache itself is kept by position)
     struct Ckpt { int pos; int slot; };
-    static constexpr int kCkpts = 16;
+    static constexpr int kCkpts = 16;     // per conversation
+    static constexpr int kCkptSlots = 96; // in all
+    static constexpr int kSaved = 24;
     std::vector<Ckpt> ckpts;            // ascending positions, all on the path hist[0 .. pos)
     std::vector<std::array<float*, 2>> ck_mem;
-    std::vector<int> ck_free;
+    std::vector<int> ck_free, ck_ref;   // free slots; conversations holding each slot
     std::vector<int> cuts;              // positions of the prompt where a state is wanted
     int ck_timeouts = 0;
     void save_ckpt();
     void drop_ckpts(int after);         // forget the states at positions > after
+    // Other conversations, least recently used first. Their pages stay in the cache pool (shared, counted, never written while shared) until the
+    // current conversation needs the room.
+    struct Conv {
+        std::array<std::vector<int32_t>, 2> pages;
+        std::vector<int32_t> hist;
+        std::vector<Ckpt> ckpts;
+    };
+    std::vector<Conv> saved;
+    void ck_unref(int slot);
+    void drop_saved(size_t i);
+    void stash();                       // keeps the current conversation in saved
+    void clear_current();
+    void own_tail();                    // the page pos lies in becomes this conversation's own
+    void kv_ensure(int g, int rows);    // makes room by dropping saved conversations
     int submit_wide(int g, const int32_t* toks, int M, int base, int seq, std::vector<std::pair<const char*, sycl::event>>* evs);
     void profile_add(std::vector<std::pair<const char*, sycl::event>>& evs);
     int32_t* un_host = nullptr;  // profile only: unique experts per block of the last step
@@ -1032,7 +1048,12 @@ double TpEngine::coverage() const { return p_->coverage; }
 const SpecStats& TpEngine::spec_stats() const { return p_->spec; }
 
 void TpEngine::reset() {
-    Impl& m = *p_;
+    p_->clear_current();
+    while (!p_->saved.empty()) p_->drop_saved(0);
+}
+
+void TpEngine::Impl::clear_current() {
+    Impl& m = *this;
     m.drop_ckpts(-1);
     m.cuts.clear();
     m.pos = 0;
@@ -1450,7 +1471,7 @@ void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tre
     full_head = full_head || last_logits_out || !lm_screen[0].s4;
     const int n0 = base_pos + 1;
     const int nmax = base_pos + M;
-    for (int g = 0; g < 2; ++g) dv[g].kvseq.ensure(dv[g].kv, nmax);
+    for (int g = 0; g < 2; ++g) kv_ensure(g, nmax);
     *n_host = n0;
     *epoch_host = ++epoch;
     if (m5_fast() && use_tree) throw std::runtime_error("tp: the draft tree needs M5_OLD=1");
@@ -1519,7 +1540,7 @@ void TpEngine::Impl::run_mtp_ex(int M, int p0, bool do_logits, bool use_mtp_h, b
     namespace sexp = sycl::ext::oneapi::experimental;
     const int n0 = p0 + 1;
     const int nmax = p0 + M;
-    for (int g = 0; g < 2; ++g) dv[g].kvseq.ensure(dv[g].kv, nmax);
+    for (int g = 0; g < 2; ++g) kv_ensure(g, nmax);
     *mtp_n_host = n0;
     const bool use_graph = opt.graphs && !opt.profile;
     const int ngrid = use_graph ? grid_bucket(nmax) : nmax;
@@ -1737,16 +1758,72 @@ void TpEngine::Impl::flush_gdp() {
 
 void TpEngine::Impl::drop_ckpts(int after) {
     while (!ckpts.empty() && ckpts.back().pos > after) {
-        ck_free.push_back(ckpts.back().slot);
+        ck_unref(ckpts.back().slot);
         ckpts.pop_back();
     }
+}
+
+void TpEngine::Impl::ck_unref(int slot) {
+    if (--ck_ref[size_t(slot)] == 0) ck_free.push_back(slot);
+}
+
+void TpEngine::Impl::drop_saved(size_t i) {
+    for (int g = 0; g < 2; ++g)
+        for (int32_t p : saved[i].pages[size_t(g)]) dv[g].kv.release(p);
+    for (const auto& c : saved[i].ckpts) ck_unref(c.slot);
+    saved.erase(saved.begin() + long(i));
+}
+
+void TpEngine::Impl::stash() {
+    if (ckpts.empty() || int(hist.size()) < ckpts.back().pos) return;
+    if (saved.size() >= size_t(kSaved)) drop_saved(0);
+    Conv c;
+    const size_t keep = size_t((ckpts.back().pos + k::KvView::kPage - 1) / k::KvView::kPage);
+    for (int g = 0; g < 2; ++g) {
+        const auto& ids = dv[g].kvseq.page_ids();
+        c.pages[size_t(g)].assign(ids.begin(), ids.begin() + long(std::min(keep, ids.size())));
+        for (int32_t p : c.pages[size_t(g)]) dv[g].kv.retain(p);
+    }
+    c.hist.assign(hist.begin(), hist.begin() + ckpts.back().pos);
+    c.ckpts = ckpts;
+    for (const auto& x : ckpts) ++ck_ref[size_t(x.slot)];
+    saved.push_back(std::move(c));
+}
+
+void TpEngine::Impl::own_tail() {
+    constexpr int P = k::KvView::kPage;
+    for (int g = 0; g < 2; ++g) {
+        auto& sq = dv[g].kvseq;
+        auto& kv = dv[g].kv;
+        sq.truncate(kv, pos);
+        if (pos % P == 0 || sq.pages() == 0) continue;
+        std::vector<int32_t> ids = sq.page_ids();
+        const int32_t old = ids.back();
+        if (kv.refs(old) == 1) continue;
+        while (kv.free_pages() == 0 && !saved.empty()) drop_saved(0);
+        if (kv.refs(old) == 1) continue;
+        ids.back() = kv.alloc();
+        kv.copy_page(ids.back(), old);
+        for (size_t i = 0; i + 1 < ids.size(); ++i) kv.retain(ids[i]);  // held while the list is rebuilt
+        sq.release(kv);
+        sq.adopt(kv, ids);
+        for (int32_t p : ids) kv.release(p);
+    }
+}
+
+void TpEngine::Impl::kv_ensure(int g, int rows) {
+    auto& d = dv[g];
+    const int need = (rows + k::KvView::kPage - 1) / k::KvView::kPage - d.kvseq.pages();
+    while (d.kv.free_pages() < need && !saved.empty()) drop_saved(0);
+    d.kvseq.ensure(d.kv, rows);
 }
 
 // Copies the recurrent state at pos to host memory (queued behind the work that produces it; nothing waits). The state must be flushed.
 void TpEngine::Impl::save_ckpt() {
     if (gdp_pending || pos <= 0 || (!ckpts.empty() && ckpts.back().pos >= pos)) return;
     constexpr size_t nx = size_t(3) * GL::kConvChannels, nl = GL::kStateFloats + nx;
-    if (ck_free.empty() && int(ck_mem.size()) < kCkpts) {
+    if (int(ckpts.size()) < kCkpts && ck_free.empty() && int(ck_mem.size()) >= kCkptSlots) while (ck_free.empty() && !saved.empty()) drop_saved(0);
+    if (int(ckpts.size()) < kCkpts && ck_free.empty() && int(ck_mem.size()) < kCkptSlots) {
         std::array<float*, 2> h{};
         for (int g = 0; g < 2; ++g) {
             size_t n = 0;
@@ -1755,19 +1832,23 @@ void TpEngine::Impl::save_ckpt() {
         }
         ck_free.push_back(int(ck_mem.size()));
         ck_mem.push_back(h);
+        ck_ref.push_back(0);
     }
-    if (ck_free.empty()) {  // all in use: give up the one closest to its neighbours, never the newest two
+    if (int(ckpts.size()) >= kCkpts || ck_free.empty()) {  // enough: give up the one closest to its neighbours, never the newest two
         size_t best = 0;
         int gap = 1 << 30;
         for (size_t i = 0; i + 2 < ckpts.size(); ++i) {
             const int d = ckpts[i + 1].pos - (i ? ckpts[i - 1].pos : 0);
             if (d < gap) gap = d, best = i;
         }
-        ck_free.push_back(ckpts[best].slot);
+        ck_unref(ckpts[best].slot);
         ckpts.erase(ckpts.begin() + long(best));
+        while (ck_free.empty() && !saved.empty()) drop_saved(0);
+        if (ck_free.empty()) return;
     }
     const int slot = ck_free.back();
     ck_free.pop_back();
+    ck_ref[size_t(slot)] = 1;
     for (int g = 0; g < 2; ++g) {
         float* h = ck_mem[size_t(slot)][size_t(g)];
         for (auto& bk : blk[g])
@@ -1782,15 +1863,53 @@ void TpEngine::Impl::save_ckpt() {
 
 int TpEngine::begin(const std::vector<int32_t>& prompt, int hint) {
     Impl& m = *p_;
-    int L = 0;
-    const int lim = int(std::min({m.hist.size(), size_t(m.pos), prompt.size() - 1}));
-    while (L < lim && m.hist[size_t(L)] == prompt[size_t(L)]) ++L;
-    const bool ok = m5_fast() && int(m.hist.size()) == m.pos && m.timeouts == m.ck_timeouts;
-    m.drop_ckpts(ok ? L : -1);
+    if (!m5_fast() || int(m.hist.size()) != m.pos || m.timeouts != m.ck_timeouts) reset();
     m.ck_timeouts = m.timeouts;
+    // The conversation that shares the longest start with this prompt, down to a saved state
+    auto shared = [&](const std::vector<int32_t>& h) {
+        const int lim = int(std::min(h.size(), prompt.size() - 1));
+        int L = 0;
+        while (L < lim && h[size_t(L)] == prompt[size_t(L)]) ++L;
+        return L;
+    };
+    auto usable = [](const std::vector<Impl::Ckpt>& c, int L) {
+        int best = 0;
+        for (const auto& x : c) if (x.pos <= L) best = x.pos;
+        return best;
+    };
+    int L = shared(m.hist), at = usable(m.ckpts, L), from = -1;
+    for (int i = int(m.saved.size()) - 1; i >= 0; --i) {
+        const int l = shared(m.saved[size_t(i)].hist), a = usable(m.saved[size_t(i)].ckpts, l);
+        if (a > at) at = a, L = l, from = i;
+    }
     const std::vector<int> cuts{std::min(hint, L), std::max(hint, L)};
+    // A prompt that goes on from (nearly) the end of a conversation takes it over; one that shares only its start leaves it as it is.
+    auto goes_on = [&](int len) { return at * 4 >= len * 3 || len - at < 512; };
+    if (from >= 0) {
+        Impl::Conv c = m.saved[size_t(from)];  // a copy of the lists; its references are taken below
+        for (int g = 0; g < 2; ++g) {
+            c.pages[size_t(g)].resize(size_t((at + k::KvView::kPage - 1) / k::KvView::kPage));
+            for (int32_t p : c.pages[size_t(g)]) m.dv[g].kv.retain(p);
+        }
+        while (!c.ckpts.empty() && c.ckpts.back().pos > at) c.ckpts.pop_back();
+        for (const auto& x : c.ckpts) ++m.ck_ref[size_t(x.slot)];
+        if (goes_on(int(c.hist.size()))) m.drop_saved(size_t(from));
+        else std::rotate(m.saved.begin() + from, m.saved.begin() + from + 1, m.saved.end());  // most recently used
+        m.stash();
+        m.drop_ckpts(-1);
+        for (int g = 0; g < 2; ++g) {
+            m.dv[g].kvseq.release(m.dv[g].kv);
+            m.dv[g].kvseq.adopt(m.dv[g].kv, c.pages[size_t(g)]);
+            for (int32_t p : c.pages[size_t(g)]) m.dv[g].kv.release(p);
+        }
+        m.ckpts = std::move(c.ckpts);
+        m.hist = std::move(c.hist);
+    } else if (at == 0 || !goes_on(m.pos)) {
+        m.stash();
+    }
+    m.drop_ckpts(at > 0 ? at : -1);
     if (m.ckpts.empty()) {
-        reset();
+        m.clear_current();
     } else {
         const auto ck = m.ckpts.back();
         constexpr size_t nx = size_t(3) * GL::kConvChannels, nl = GL::kStateFloats + nx;
@@ -1802,12 +1921,14 @@ int TpEngine::begin(const std::vector<int32_t>& prompt, int hint) {
                     m.dv[g].q->memcpy(bk->gdp_xlog, h + GL::kStateFloats, nx * 4);
                     h += nl;
                 }
+            m.dv[g].q->wait();  // the slot may be given away and rewritten
         }
         m.pos = ck.pos;
         m.hist.resize(size_t(ck.pos));
         m.pend_p0 = m.pend_m = m.gdp_pending = 0;
         m.pend_tok.clear();
         m.spec = {};
+        m.own_tail();
     }
     m.cuts = cuts;
     return m.pos;
@@ -1962,7 +2083,7 @@ void TpEngine::forward_wide(const std::vector<int32_t>& toks, std::vector<float>
     if (!m.wb[0].P || M > m.wb[0].P) throw std::runtime_error("forward_wide: chunk too large");
     m.flush_gdp();
     std::copy(toks.begin(), toks.end(), m.wide_tok);
-    for (int g = 0; g < 2; ++g) m.dv[g].kvseq.ensure(m.dv[g].kv, m.pos + M);
+    for (int g = 0; g < 2; ++g) m.kv_ensure(g, m.pos + M);
     int n = 0;
     for (int g = 0; g < 2; ++g) n = m.submit_wide(g, m.wide_tok, M, m.pos, m.wide_seq, nullptr);
     m.wide_seq += n;
@@ -2009,7 +2130,7 @@ int32_t TpEngine::prefill(const std::vector<int32_t>& toks, std::vector<float>* 
             int M = int(std::min<size_t>(size_t(m.wb[0].P), toks.size() - 1 - off));
             for (int cut : m.cuts)
                 if (cut - m.pos >= m.wide_min && cut < m.pos + M) M = cut - m.pos;
-            for (int g = 0; g < 2; ++g) m.dv[g].kvseq.ensure(m.dv[g].kv, m.pos + M);
+            for (int g = 0; g < 2; ++g) m.kv_ensure(g, m.pos + M);
             int n = 0;
             for (int g = 0; g < 2; ++g) {
                 n = m.submit_wide(g, m.wide_tok + off, M, m.pos, m.wide_seq, m.opt.profile ? &evs : nullptr);
