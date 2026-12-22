@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 #include "engine/engine.hpp"
 #include "engine/layout.hpp"
 

@@ -13,3 +13,15 @@ Reference implementations consulted (no code copied):
 
 This project is not affiliated with, endorsed by, or sponsored by Mistral AI or Intel.
 Model weights are not included; they are subject to their own license terms.
+
+------------------------------------------------------------------------------------------------------------------------
+
+This repository is a modified copy of NemoChonkXe2 (https://github.com/wiesion/NemoChonkXe2, commit dcbb346, 18 December 2026).
+Modifications Copyright 2026 dzbodula, Apache License 2.0. They add the tuned mode for two 32 GB cards (--two-cards), its kernels, the tool-call
+guard, conversation reuse in that mode, and the benchmarks in bench/. Upstream files that were changed say so in their first lines;
+`git diff dcbb346` shows every change. The modifications were written with AI coding assistants (Claude Code; an intermediate version of the
+two-card mode with Google Antigravity). They are not endorsed by the authors of NemoChonkXe2.
+
+The mailbox all-reduce between the two cards (src/kernels/tp_ops.hpp, allreduce2_mail and what builds on it) follows the protocol of
+Xenithium (https://github.com/Niluthon/Xenithium), Copyright 2026 Niluthon, Apache License 2.0, by way of its modified copy
+B-Line (https://github.com/nxtlvlyt/b-line), Modifications Copyright 2026 nxtlvltech, Apache License 2.0.

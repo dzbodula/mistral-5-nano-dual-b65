@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 #include <cstdlib>
 // nemo_serve: OpenAI-compatible multi-session server (one process, C++ only).
 //

@@ -1,152 +1,109 @@
-# NemoChonkXe2
+# Mistral 5 Nano at 200+ tokens/s on two Intel Arc Pro B65s
 
-A purpose-built inference engine and OpenAI-compatible server for
-**[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**
-on **Intel Arc Battlemage (Xe2) GPUs**: Arc Pro B50, B60, B65, B70, 1–4 cards.
+A 95-billion-parameter model, fast enough to work as a coding agent on two 32 GB workstation cards.
 
-It is deliberately narrow: one model, one GPU family. In exchange it runs a 95B-parameter MoE
-at interactive speed on hardware that general engines serve poorly:
+This is a modified copy of [NemoChonkXe2](https://github.com/wiesion/NemoChonkXe2), an inference engine for
+[NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on Intel Arc. It adds a mode tuned for two B65 cards
+(`--two-cards`) and a benchmark that measures finished work, not only tokens.
 
-- **One 32 GB card:** ~67 tok/s decode with 60% of the experts in system RAM (computed on the CPU).
-- **Two B70s:** 80 tok/s decode, 100–117 tok/s with MTP speculative decoding, ~4,500 tok/s prefill,
-  up to ~580 tok/s aggregate across 16 concurrent sessions.
-- **Multi-session serving** built for agent workloads: continuous batching, paged FP8 KV, and a
-  prefix cache that lets an agent's next turn and its subagents' shared system prompt skip prefill.
-- Full model: text, **vision** (image input) and **MTP** (depth-3 speculative decoding).
+| Two Arc Pro B65, one request at a time | |
+|---|---|
+| Writing, over HTTP with the model card's sampling | **206 tokens/s** (median of 30 answers) |
+| Writing, prompts nothing was tuned on | **217 tokens/s** |
+| Reading a prompt of 8,000 tokens | **1.62 s** (4,847 tokens/s) |
+| Next step of an agent, conversation kept | 0.04–0.1 s to the first token |
+| Accuracy against full precision, public text | perplexity +0.04%, same top word 98% |
+| Memory | 27 GB per card, 2.1 GB of main memory |
+| Hard coding jobs finished right | **19 of 24** (Qwen4 35B on the same cards: 17 of 24) |
 
-Numbers, hardware and methodology: [docs/benchmarks.md](docs/benchmarks.md).
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/ladder-dark.svg"><img src="docs/img/ladder-light.svg" alt="Writing speed after each group of changes"></picture>
 
-> Unofficial project, not affiliated with Mistral AI or Intel. Model weights are not included.
-> The model is a preview release; a final release may need engine changes.
+## Does it get real work done?
 
-## How it fits a 95B model
+Tokens per second say little about an agent. So the benchmark hands 22 coding jobs to a stock agent harness and lets it work until it says it is done: fix a
+bug, add a feature, rename something across a project, find the cause in a log, write a patch tool, speed up a slow report without changing its output.
+Hidden checks then decide. They were proven beforehand: each one refuses the untouched project and accepts a known right answer.
 
-The routed experts (47.9 GB of MXFP4) stay in **pinned system RAM**. VRAM holds the dense weights
-(repacked to 8-bit, ~4.6 GB), the KV cache (reserved first, so context is never traded away) and,
-with whatever is left, a cache of the most-used experts. Experts that aren't cached are computed
-on the CPU with AVX-512 while the GPU runs the layer's mixer: the model's "shortcut MoE" decides
-a layer's experts before its mixer runs, which gives the CPU a head start. With several GPUs, a
-planner splits the layers so each card caches the experts of its own layers.
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/agent-right-dark.svg"><img src="docs/img/agent-right-light.svg" alt="Coding jobs finished right"></picture>
 
-Details: [docs/design.md](docs/design.md). Model internals: [docs/architecture.md](docs/architecture.md).
-
-## Requirements
-
-- 1–4 Intel Arc Battlemage GPUs (B50 16 GB, B60 24 GB, B65/B70 32 GB). Other GPUs are not supported.
-- **System RAM: 64 GB minimum, 96–128 GB recommended** (47.9 GB of experts are pinned).
-- An x86-64 CPU. **AVX-512** (e.g. AMD Zen 4/5) is needed for the CPU expert path; without it,
-  uncached experts are read by the GPU over PCIe, which is slower at low expert coverage. Host
-  memory bandwidth matters at low coverage.
-- Linux with the `xe` kernel driver (kernel 6.17 or newer) and a current Intel compute runtime;
-  Docker.
-- The model snapshot (~63 GB): `hf download mistralai/NemoChonk-Nano-95B-A7B-Preview`.
-
-Rough expectations by VRAM (see the benchmarks for measurements on a B70 limited to each size):
-
-| Setup | Experts in VRAM | Decode, 1 session |
+| Average time for all jobs of a set | Mistral 5 Nano 95B, this engine | Qwen4 35B, same cards |
 |---|---|---|
-| 1× 16 GB | ~5% | ~35 tok/s (host RAM bound) |
-| 1× 24 GB | ~20% | ~50 tok/s |
-| 1× 32 GB | ~40% | ~65 tok/s |
-| 2× 32 GB | ~97–100% | 80, with MTP 100+ tok/s |
+| Everyday, set A (7 jobs) | 99 s | 88 s |
+| Everyday, set B (7 jobs) | 43 s | 41 s |
+| Hard (8 jobs) | 966 s | 1,226 s |
+
+Everyday jobs are a draw, with Qwen slightly quicker. On the hard jobs Mistral needs a fifth less time, and each of its three rounds was faster than each of Qwen's.
+It got two more of the 24 right, which is too few to call it the better coder. Qwen's engine writes more tokens per second; Mistral gets there by writing 28% fewer of them and by
+never getting a tool call wrong: 0 of 1,605 calls were malformed, against 25 of 1,008.
+
+Every job, round and caveat: [docs/benchmarks.md](docs/benchmarks.md).
+
+## How it works, in short
+
+1. **Every layer runs on both cards.** They add up their halves through small mailboxes in each other's memory, without the driver or the CPU.
+2. **Kernels for 20 cores.** The B65 has a big card's memory with fewer cores, so the older kernels waited for memory. The new ones keep loads in
+   flight and spend one matrix row per token where the old ones spent sixteen.
+3. **More than one token per pass.** The model's own drafting layer guesses up to five words, for as long as it is confident. Text that repeats is copied ahead.
+   Every word is still drawn from the full model.
+4. **Reading in chunks of 2,048 tokens**, so a layer's experts are fetched once per chunk.
+5. **Nothing is read twice.** Conversations stay in memory, and the work goes before side requests such as session titles.
+6. **Tool calls always parse.** Words that would break the JSON or name an unknown argument are never offered.
+
+The full story, with what each step was worth and what didn't work: [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Quick start
 
-```bash
-git clone https://github.com/wiesion/NemoChonkXe2 && cd NemoChonkXe2
-docker build -t nemochonk-dev:2026.3 docker/        # oneAPI 2026.3 + ocloc for AOT
-scripts/dev.sh build                                 # builds into build/
-
-# the model is found in the Hugging Face cache, or set NEMO_MODEL=/path/to/snapshot
-scripts/dev.sh ./build/nemo_probe                    # GPUs, VRAM, PCIe link, bandwidths
-scripts/dev.sh bash -c './build/nemo_plan --model $NEMO_MODEL'   # placement for your hardware
-scripts/dev.sh bash -c './build/nemo_run --model $NEMO_MODEL --prompt "Write a haiku about GPUs."'
-```
-
-The container gets a hard memory cap (`NEMO_MEM`, default 100g) and unlimited `memlock`.
-
-### Server
+You need two Intel Arc cards with 32 GB (measured on the B65), Linux with the `xe` driver, Intel oneAPI 2026.2 or newer with `ocloc`, 16 GB of free main memory
+and the model (63 GB). Measured with compute runtime 26.44 and Level Zero loader 1.34.
 
 ```bash
-NEMO_PUBLISH=8000 scripts/dev.sh bash -c './build/nemo_serve --model $NEMO_MODEL --host 0.0.0.0 --port 8000'
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ~/models/NemoChonk-Nano
+
+source /opt/intel/oneapi/setvars.sh
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DNEMO_AOT_DEVICES=bmg-g31
+ninja -C build
+
+NEMO_MODEL=~/models/NemoChonk-Nano scripts/start-two-cards.sh --think-limit 600
 ```
 
-The server is then reachable at `http://127.0.0.1:8000/v1` from the host. Any OpenAI client works:
+The server speaks the OpenAI API at `http://127.0.0.1:8000/v1`: streaming, tool calls, `reasoning_effort` (low, high, max) and JSON schemas.
 
-```bash
-curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "model": "NemoChonk-Nano-95B-A7B-Preview",
-  "messages": [{"role": "user", "content": "Hello!"}],
-  "reasoning_effort": "low", "stream": true }'
-```
-
-Supported: streaming, `tools`/`tool_calls`, `reasoning_effort` (low/high/max, returned as
-`reasoning_content`), `response_format` with JSON schema, images as base64 `image_url`,
-`/v1/completions`, `/v1/models`, `GET /stats`.
-
-Useful options:
-
-| Option | Default | |
-|---|---|---|
-| `--gpus N` | all (up to 4) | number of GPUs |
-| `--sessions N` | 16 | concurrent session slots |
-| `--ctx N` | 131072 | max context per session (capped to the KV pool) |
-| `--kv-gb G` | 1/8 of VRAM | KV pool; reserved before the expert cache |
-| `--no-vision` | | skip the vision tower (3.3 GB more for experts) |
-| `--mtp D` / `--no-mtp` | auto | MTP speculative decoding (on at ≥ 56 GB VRAM) |
-| `--mtp-cache-frac F` | 0.25 | VRAM share of the MTP layer's experts below full coverage |
-| `--prefix-cache-gb G` | 4 | host memory for shared-prefix GDP checkpoints |
-| `--swap-gb G` | 8 | host memory for preempted long sessions |
-| `--static-cache` | | freeze the expert cache (exact seed reproducibility below 100% coverage) |
-| `--vram-gb G` | | use at most G GB per GPU (simulate a smaller card) |
-| `--split B` | planner | first block on GPU 1 (2 GPUs) |
-
-## Tools
-
-| Tool | Purpose |
+| Option | |
 |---|---|
-| `nemo_probe` | devices, PCIe links, VRAM/PCIe/host bandwidth |
-| `nemo_plan` | VRAM/host placement for the detected GPUs and flags |
-| `nemo_run` | generation, benchmarks (`--sessions`, `--profile`), parity checks (`--parity-ref`, `--bf16`) |
-| `nemo_serve` | OpenAI-compatible server |
-| `nemo_loadtest` | scheduler scenarios (agent + subagents) without HTTP |
-| `nemo_kbench`, `nemo_cpubench` | kernel benchmarks and correctness checks against FP64 |
-| `test_core`, `test_layout` | unit tests (no GPU / model needed for `test_layout`) |
+| `--two-cards` | the tuned mode; the start script sets it |
+| `--think-limit N` | at low effort, end one stretch of thinking after about N tokens (600 in the benchmarks) |
+| `--default-effort low` | effort for requests that name none |
+| `--copy-min N` | shortest repeat worth copying ahead (3; 0 turns it off) |
+| `--chunk N` | prompt tokens per pass (2,048) |
 
-Tests: `tests/serve/smoke.py`, `bench.py`, `prefix.py` (against a running server),
-`scripts/parity.sh` (W8 vs BF16), `scripts/tokenizer_parity.sh` (vs mistral-common),
-`tests/chat/check_template.py` (chat template vs the Jinja reference).
+For one card, other Arc cards, images, or many sessions at once, use the engine's original modes: [docs/upstream-readme.md](docs/upstream-readme.md).
 
-## Troubleshooting
+## Run the benchmarks yourself
 
-- **Only one of several GPUs is visible in the container:** check that every `/dev/dri/renderD*`
-  belongs to the `render` group (`ls -l /dev/dri`). On some hosts a card's node comes up
-  `root:root`; `sudo udevadm trigger -s drm` or a udev rule with `GROUP="render"` fixes it. As a
-  workaround, `NEMO_ROOT=1 scripts/dev.sh ...` runs the container as root.
-- **Pinned allocation fails:** raise `memlock` on the host (the container uses `--ulimit memlock=-1`)
-  and make sure enough RAM is free (see Requirements).
-- **PCIe slower than expected:** `nemo_probe` prints the negotiated link of each card.
-- **Profiling:** `nemo_run --profile` separates GPU time per kernel category; `nemo_run --spills`
-  lists kernels that spill registers.
+```bash
+python3 bench/speed/http_speed.py --url http://127.0.0.1:8000
 
-## Status and limitations
+npm i -g @deepseek-ai/dsh
+cd bench/agent
+python3 selftest.py          # proves every check, no model needed
+python3 run.py --name mistral --url http://127.0.0.1:8000 --model mistral-5-nano --suite hard --note --rounds 3 --out ../results/mine.jsonl
+python3 summarize.py ../results/mine.jsonl --jobs
+```
 
-- Tested on 2× Arc Pro B70 and on one B70 with limited VRAM. B50/B60/B65 are expected to work
-  (budgets derive from detected VRAM) but haven't been measured on real cards.
-- `--tp` (tensor-parallel decode) is experimental: single session, no MTP/vision/batched prefill.
-- MTP doesn't help on a single card (verify rows multiply the CPU work for uncached experts).
-- Prompt processing below full expert coverage is limited by PCIe and host RAM bandwidth.
-- The CPU expert path needs AVX-512 (no AVX2 kernel yet).
+`run.py` works with any OpenAI-compatible server. The jobs run commands on your machine as you, with 4 GB of memory per program and no other fence, so use
+a machine or an account where that is fine.
 
-## Acknowledgements
+## Limits
 
-The model math was checked against llama.cpp PR #35028 (ngxson), which also served as an independent
-numerical reference, and Mistral's vLLM fork. Intel's `llm-scaler` and `vllm-xpu-kernels` were
-useful references for Battlemage ESIMD patterns.
+- One request at a time in this mode. Subagents wait for each other.
+- Text only in this mode.
+- Tuned for two 32 GB cards with 20 cores; other pairs should run but have not been measured.
+- The model is a preview release.
 
-This engine was developed with substantial help from an AI coding assistant (Claude Code). Every
-kernel and path is checked against FP64/BF16 references; see [docs/benchmarks.md](docs/benchmarks.md).
+## Credits
 
-## License
+- [NemoChonkXe2](https://github.com/wiesion/NemoChonkXe2) by Thomas Wieser is the engine underneath: loader, tokenizer, model math, server and scheduler.
+- [Xenithium](https://github.com/Niluthon/Xenithium) by Niluthon, and [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech, are where the mailbox protocol between the cards comes from.
+- The changes were written with AI coding assistants: mostly Claude Code, and an early version of the two-card mode with Google Antigravity.
 
-Apache License 2.0, see [LICENSE](LICENSE). Bundled third-party code: see [NOTICE](NOTICE).
+Apache License 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE). Not affiliated with Mistral AI or Intel. Model weights are not included.

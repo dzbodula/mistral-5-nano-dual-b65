@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Routed-expert FFN for batch-1 decode, MXFP4 weights dequantized in registers.
 //
 // Each expert slot is the on-disk byte image (see ExpertLayout):

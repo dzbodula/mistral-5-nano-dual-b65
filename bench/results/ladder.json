@@ -1,0 +1,11 @@
+{
+ "about": "m5_bench, ten mixed prompts (bench/speed/standard.jobs), greedy, one at a time, tokens/s pooled over all answers; same machine, 21-22 December 2026",
+ "writing": [
+  ["Starting point: both cards on every layer", 146.9],
+  ["Kernels rewritten for 20 cores", 194.8],
+  ["4-bit draft head, two-pass output head", 206.9],
+  ["Small steps fused", 223.4],
+  ["Draft depth from the drafter's confidence", 230.9],
+  ["Release", 234.47]
+ ]
+}

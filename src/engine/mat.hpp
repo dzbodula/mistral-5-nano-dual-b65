@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Dense weight matrix on one GPU (BF16, W8, or W4-g32) with B65-tuned GEMV / few-token XMX / batched entry points.
 #pragma once
 

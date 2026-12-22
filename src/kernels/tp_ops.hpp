@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Tensor-parallel (2 GPUs) helpers: P2P / host self-flagging mailbox all-reduce (BF16/FP32,
 // single-row and multi-row), legacy host-pinned all-reduce, and split-vocab batched argmax.
 #pragma once

@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Fused GDP decode step (one token or T consecutive tokens, one layer), SYCL ND-range.
 // Supports optional per-token state snapshots (snap_state / snap_conv) for zero-overhead MTP rollback.
 #pragma once

@@ -1,102 +1,165 @@
 # Benchmarks
 
-## Test system
+Everything here was measured on one machine on 21–22 December 2026: two Intel Arc Pro B65 (20 Xe2 cores, 32 GB, 608 GB/s each), AMD Ryzen 9 9950X, 32 GB of
+DDR5-6000, Ubuntu 26.04 with kernel 7.0, compute runtime 26.44, Level Zero loader 1.34, oneAPI 2026.2. The build is the one in this repository. The raw results are in
+[bench/results](../bench/results).
 
-- 2× Intel Arc Pro B70 (BMG-G31, 32 GB, 608 GB/s). Measured 600 GB/s VRAM read.
-- PCIe: each card on its own CPU root port, x8. The links train at **16 GT/s x8 (Gen4)**:
-  14.3 GB/s host↔device per card.
-- AMD Ryzen 9 9900X (Zen 5, AVX-512), 118 GiB DDR5 at ~48 GB/s measured read bandwidth.
-- Ubuntu 26.04, kernel 7.0, `xe` driver, compute-runtime 26.44, oneAPI 2026.3.
-- Model: `mistralai/NemoChonk-Nano-95B-A7B-Preview`, W8 dense weights (default), MXFP4 experts,
-  FP8 paged KV.
+## Coding jobs
 
-Host DRAM bandwidth and PCIe speed set the cost of uncached experts. A machine with faster memory
-or a Gen5 link will do better wherever expert coverage is below 100%.
+**What is measured.** An agent harness ([DeepSeek Harness](https://www.npmjs.com/package/@deepseek-ai/dsh) 0.2.2-rc.1, unmodified, empty settings) gets a request and a small git
+repository. The model reads, edits, runs commands and tests on its own until it says it is done or time is up: 100 seconds for an everyday job, 240 for a hard one.
+Then checks that the model never saw score the result. A job counts as right only if every check passes; the mean score gives credit for the share that
+did. Each check was proven beforehand: it refuses the untouched project and accepts a reference answer (`selftest.py`).
 
-Reproduce with `nemo_run`, `nemo_loadtest` and `tests/serve/*.py` as shown below. `nemo_run
---profile` prints a per-kernel-category breakdown.
+**Who competes.** Mistral 5 Nano (95B, this engine) and Qwen4 35B-A3B on the same two cards. The Qwen is a community fine-tune of the 35B model in 8 bits
+(`qwen4-35b-a3b-uncensored-w8`) on the [B-Line](https://github.com/nxtlvlyt/b-line) engine, which writes much faster: it is the model this workstation used before. Both run at low
+reasoning effort with a 131,072-token context, with the same harness, jobs, limits and extra instruction.
 
-## Two B70s (layer split, default)
+| Jobs | Model | Right | Mean score | Seconds for all jobs, average (each round) | Malformed tool calls |
+|---|---|---|---|---|---|
+| Everyday, set A (7 jobs) | Mistral 5 Nano, note | **20 of 21** | 95.2% | **99** (94, 105, 97) | 0 of 215 |
+| Everyday, set A (7 jobs) | Qwen4 35B, note | **21 of 21** | 100.0% | **88** (81, 105, 78) | 6 of 167 |
+| Everyday, set B (7 jobs) | Mistral 5 Nano, note | **21 of 21** | 100.0% | **43** (40, 45, 45) | 0 of 196 |
+| Everyday, set B (7 jobs) | Qwen4 35B, note | **21 of 21** | 100.0% | **41** (41, 48, 36) | 3 of 137 |
+| Everyday, set B (7 jobs) | Mistral 5 Nano | **21 of 21** | 100.0% | **51** (51, 47, 55) | 0 of 251 |
+| Everyday, set B (7 jobs) | Qwen4 35B | **21 of 21** | 100.0% | **42** (43, 37, 44) | 6 of 136 |
+| Hard (8 jobs) | Mistral 5 Nano, note | **19 of 24** | 98.8% | **966** (1028, 932, 938) | 0 of 943 |
+| Hard (8 jobs) | Qwen4 35B, note | **17 of 24** | 94.8% | **1226** (1291, 1099, 1288) | 10 of 568 |
 
-With the default KV pool (1/8 of VRAM) the planner caches 97–100% of the trunk experts in VRAM.
+"note" means the few lines of [working_habits.txt](../bench/agent/working_habits.txt) are added to the system prompt.
+
+**easy_a**: seconds per job, average over the rounds (share of the checks passed when below 100%)
+
+| Job | mistral-note | qwen-note |
+|---|---|---|
+| bugfix | 11 | 15 |
+| feature | 15 | 8 |
+| rename | 8 | 5 |
+| logs | 10 | 9 |
+| scratch | 24 (67%) | 29 |
+| helpers | 13 | 9 |
+| big | 16 | 13 |
+
+**easy_b**: seconds per job, average over the rounds (share of the checks passed when below 100%)
+
+| Job | mistral | mistral-note | qwen | qwen-note |
+|---|---|---|---|---|
+| dates | 8 | 6 | 7 | 6 |
+| flags | 7 | 7 | 5 | 5 |
+| ports | 8 | 7 | 7 | 8 |
+| merge | 5 | 5 | 4 | 3 |
+| readme | 3 | 3 | 3 | 3 |
+| dead | 9 | 6 | 8 | 10 |
+| move | 11 | 8 | 6 | 5 |
+
+**hard**: seconds per job, average over the rounds (share of the checks passed when below 100%)
+
+| Job | mistral-note | qwen-note |
+|---|---|---|
+| calc | 116 | 178, stopped at the limit 1× |
+| cache | 102 | 108 |
+| patch | 182 | 212 (75%), stopped at the limit 2× |
+| recur | 169 (98%) | 241 (95%), stopped at the limit 3× |
+| fast | 238 (95%), stopped at the limit 2× | 241 (95%), stopped at the limit 3× |
+| stream | 53 (99%) | 133 |
+| reserve | 81 (98%) | 82 (93%) |
+| bisect | 24 | 31 |
+
+**What went wrong in the jobs that were not right**
+
+| Model | Job | Rounds | The mistake |
+|---|---|---|---|
+| Mistral | `recur` (calendar rules) | 2 | a rule that never matches a date loops forever; the other 28 checks pass |
+| Mistral | `fast` (speed up a report) | 1 | time ran out before the report was faster |
+| Mistral | `stream` (event-stream parser) | 1 | one line of a megabyte, fed byte by byte, takes far too long; the other 50 checks pass |
+| Mistral | `reserve` (stock reservations) | 1 | cancelling a reservation adds the goods to the stock a second time |
+| Mistral | `scratch` (Markdown tables to CSV) | 1 | insists on three dashes in the separator row, which the job doesn't ask for |
+| Qwen | `patch` (apply diffs) | 3 | accepts a damaged patch (2 rounds), takes a match that isn't the nearest (1); in the third, time ran out with a tool that refuses ordinary diffs |
+| Qwen | `recur` | 2 | one check short when time ran out; wrong time in a daylight-saving gap and an error for a rule that never matches |
+| Qwen | `fast` | 1 | time ran out before the report was faster |
+| Qwen | `reserve` | 1 | two items can't be reserved together |
+
+**Read this before quoting it.**
+
+- Three rounds each are enough to see the time on the hard jobs (every Mistral round was faster than every Qwen round) but not to rank the models on quality: 19 against 17 of 24 can be luck.
+  On the everyday jobs the rounds overlap.
+- Use the "Right" column. The mean score is generous, because an untouched project already passes some checks: 85% of those for `fast`, 55% for `bisect`, 41% for `cache`.
+- Two checks were corrected after the final rounds, and all 48 saved results of the hard jobs were scored again. A check that hangs used to void the whole job and now
+  fails alone (three Mistral results went from 0% to 97–98%). A diff format the job never mentions was taken out of `patch` (one Qwen result went from 86% to 90%). The number of jobs that
+  are fully right did not change for either model.
+- Set A was used while tuning the engine and the note, so it flatters the result. Set B and the wording of its jobs were left alone, which is why it is also shown
+  without the note. The hard jobs were used to find engine faults, and an earlier note was tried on them once.
+- Both models often work on `fast` until the limit, partly because they time the slow original first and wait for it. What is on disk at the limit is checked all the same.
+- Low effort is Mistral's best setting for these jobs. Qwen was also run once at its normal effort before the final rounds: 6 of 8 hard jobs in 1,504 s, against 6 of 8 in 1,392 s at low
+  effort. Those runs used an earlier version of the kit.
+- One Mistral round of the hard jobs was thrown out and run again: a test program written by the model used up the machine's memory and the server shut itself
+  down, so the jobs after it ran without a model. Every program now gets 4 GB at most. The first Qwen round of the hard jobs ran before that cap and did not hit it.
+
+## Speed
+
+Over HTTP, as a user sees it (`bench/speed/http_speed.py`): ten different requests, three times each, temperature 1.0, min_p 0.005, high effort, 320 tokens after the first,
+wall clock, nothing cached.
 
 | | |
 |---|---|
-| Decode, single session | 80–82 tok/s (12.1–12.4 ms/token) |
-| Decode, single session with MTP (default) | 100–117 tok/s |
-| Decode, single session, `--tp` (experimental) | 127 tok/s (7.9 ms/token) |
-| Prefill, 4.5K-token prompt | 4,100 tok/s |
-| Prefill, 18K-token prompt | 4,530 tok/s |
+| Writing, median of 30 answers | **205.9 tokens/s** |
+| Writing, slowest and fastest answer | 182 and 270 |
+| First token of a short prompt, median | 57 ms |
+| Reading 2,025 tokens, first token after | 0.40 s (5,096 tokens/s); four facts repeated: yes |
+| Reading 7,832 tokens, first token after | 1.62 s (4,847 tokens/s); four facts repeated: yes |
+| Reading 13,257 tokens, first token after | 2.77 s (4,786 tokens/s); four facts repeated: yes |
+| Reading 31,034 tokens, first token after | 6.74 s (4,603 tokens/s); four facts repeated: yes |
+| Reading 62,445 tokens, first token after | 14.70 s (4,248 tokens/s); four facts repeated: yes |
 
-Batched decode (`nemo_run --sessions N`), aggregate / per session:
+Inside the engine (`m5_bench --jobs`, greedy, up to 1,300 tokens per answer):
 
-| Sessions | 2 | 4 | 8 | 16 |
-|---|---|---|---|---|
-| aggregate | 146 | 255 | 405 | 583 tok/s |
-| per session | 73 | 64 | 51 | 36 tok/s |
+| Prompts | tokens/s |
+|---|---|
+| Ten standard prompts, used while tuning (`standard.jobs`) | 234.5 |
+| Ten held-out prompts (`heldout.jobs`) | **216.6** |
+| Standard prompts, the older kernels in the same build (`M5_OLD=1`) | 143.0 |
 
-Server (`nemo_serve`, `tests/serve/bench.py`): main agent with a 4.6K-token document plus 15
-subagents, **516 tok/s aggregate**, subagent time to first token 0.5–1.0 s. The main agent's
-second turn reuses 4,592 cached tokens: time to first token 0.10 s.
+The step-by-step history of these numbers is in [how-it-works.md](how-it-works.md).
 
-## One B70, and smaller cards simulated
+**Next to others.** The closest public result for the same model on the same two cards is
+[this report](https://github.com/SergiioB/xe-serve/issues/210) for xe-serve 0.16.1: 116.4 tokens/s for 320 tokens after the first, with the same sampling and effort,
+3,828 tokens/s reading 13,616 tokens and 3,083 tokens/s reading 64,505. The test above follows its description, but the prompts, the drivers and the rest of the machine
+differ, so take it as a rough comparison. NemoChonkXe2 itself reports 100–117 tokens/s on two of the larger B70 cards; it needs 64 GB of main memory and could not
+be run on this machine for a direct comparison.
 
-`--vram-gb` limits the VRAM the engine uses on one B70. This simulates the **capacity** of a
-B60 (24 GB) or B50 (16 GB) but keeps the B70's bandwidth and PCIe link, so real B60/B50 cards will be
-slower where dense-weight reads dominate (B60 456 GB/s, B50 224 GB/s) and faster where their PCIe
-link is (Gen5).
+## Accuracy
 
-`nemo_loadtest`, text only, dynamic expert cache:
+The dense weights run at 8 bits; the experts stay in the 4-bit format they were published in. The test scores 60 passages of 257 tokens from the modules of Python's standard library
+(`bench/quality/make_text.py`), once with the dense weights at full precision (BF16) and once at 8 bits, and compares the two at every position.
 
-| | 32 GB | 24 GB | 16 GB |
+| | Perplexity | KL | Same top word |
 |---|---|---|---|
-| Experts cached in VRAM | 40% | 23% | 5% |
-| Decode, single session | 67 tok/s | 53 tok/s | 36 tok/s |
-| 4.6K-token prompt: time to first token | 10.4 s | 13.5 s | 16.5 s |
-| 8 subagents + a 4.6K-token prompt: aggregate | 70 tok/s | 46 tok/s | 29 tok/s |
-| ... time to first token of subagents | 0.2–1.1 s | 0.3–1.8 s | 0.5–3.3 s |
-| ... longest pause between two tokens | 0.49 s | 0.62 s | 0.97 s |
+| Full precision (BF16) | 2.9768 | | |
+| 8 bits, writing path (a few tokens per step) | 2.9781 (+0.04%) | 0.0042 | 97.95% |
+| 8 bits, reading path (large chunks) | 2.9779 (+0.04%) | 0.0043 | 97.86% |
 
-`nemo_serve` (vision tower loaded, so less room for experts), `tests/serve/bench.py` with 8 subagents:
+KL is the average distance between the two distributions over all 262,144 words; 0 means identical. Changing nothing but the number of tokens per step moves the full-precision
+arithmetic by about the same amount (0.0041), because the experts' activations are rounded to 16 bits.
 
-| | 32 GB | 24 GB | 16 GB |
-|---|---|---|---|
-| KV pool | 767K tokens | 575K tokens | 383K tokens |
-| Experts cached | 30% | 15% | 0% |
-| Aggregate | 58 tok/s | 43 tok/s | 28 tok/s |
-| Agent turn 2 (4.6K tokens cached): time to first token | 0.38 s | 0.61 s | 1.0 s |
+Other checks:
 
-At low coverage, decode is bound by host DRAM (uncached experts are computed on the CPU) and
-prefill by PCIe (every chunk restages the uncached experts: ~45 GB per 1K-token chunk at 16 GB).
+| Check | Result |
+|---|---|
+| Sampler against exact probabilities (`test_sampling`) | 349 cases; worst 5.2 sigma, 5 beyond 3 |
+| Two-pass output head against the full 8-bit head | 0 of 18,176 tokens differ |
+| Conversation reuse against reading everything again | 26 turns: same next word 26 times, KL 0.0007 |
+| Pausing an answer and continuing it | 36 pauses: same next word 36 times |
+| Tool-call guard against Python's strict JSON parser | 0 disagreements in 30,024 made-up calls |
+| Finding a fact in a long prompt | right at every length tried, up to 107,896 tokens |
 
-## Quality
-
-Teacher-forced comparisons over 64–200 generated tokens:
-
-| Comparison | KL (mean) | top-1 agreement |
-|---|---|---|
-| Engine BF16 vs llama.cpp PR #35028 (CPU, BF16 GGUF) | 1.5e-4 – 1.1e-3 | 97–100% |
-| Engine W8 (default) vs engine BF16 | 1.0e-3 – 1.6e-3 | 98.8% |
-| Engine W8 + FP8 KV vs engine BF16 | 1.1e-3 – 2.3e-3 | – |
-| Reference FP8 path (emulated, `--fp8-ref`) vs BF16 | 7.4e-3 – 8.6e-3 | – |
-
-Vision embeddings vs llama.cpp mtmd (F32 mmproj): median token error 2.1e-3.
-
-`scripts/parity.sh` reruns the W8-vs-BF16 check (the first run writes the BF16 references).
-
-## Commands
+## Run it yourself
 
 ```bash
-# single-session decode
-scripts/dev.sh bash -c './build/nemo_run --model $NEMO_MODEL --gpus 2 --n 256 --prompt "Explain DPAS."'
-# batched decode
-scripts/dev.sh bash -c './build/nemo_run --model $NEMO_MODEL --gpus 2 --sessions 8 --n 128'
-# scheduler load test: 8 subagents, then a long prompt arrives
-scripts/dev.sh bash -c './build/nemo_loadtest --model $NEMO_MODEL --gpus 1 --main-file tests/prompts/long.txt \
-    --subagents 8 --sub-gen 300 --main-gen 100 --stagger-ms 50 --main-last'
-# simulate a 16 GB card on a bigger one
-scripts/dev.sh bash -c './build/nemo_loadtest --model $NEMO_MODEL --gpus 1 --vram-gb 16 --main-file tests/prompts/short.txt --subagents 0'
-# server benchmarks (server running on 127.0.0.1:8000)
-python3 tests/serve/bench.py tests/prompts/long.txt 8
-python3 tests/serve/prefix.py
+python3 bench/speed/http_speed.py --url http://127.0.0.1:8000
+python3 bench/quality/make_text.py --tokenize build/nemo_tokenize --tekken $NEMO_MODEL/tekken.json --out text.txt
+build/m5_bench --model $NEMO_MODEL --bf16 --ctx 1024 --mtp 0 --draft-vocab 0 --score text.txt --ref-write full.ref      # 16 GB file
+build/m5_bench --model $NEMO_MODEL --ctx 1024 --mtp 0 --draft-vocab 0 --score text.txt --ref-read full.ref
+build/m5_bench --model $NEMO_MODEL --jobs bench/speed/heldout.jobs
 ```
+
+The coding jobs are described in the [README](../README.md#run-the-benchmarks-yourself).

@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // W8 repack (Q8_0-style): int8 weights + one FP16 scale per 32 consecutive inputs.
 // Stored as two arrays per matrix: qs [N][K] int8, d [N][K/32] FP16 (as raw uint16 bits).
 // 1.0625 bytes per weight. Lossy vs BF16 (rms ~0.3-0.5% per weight), but closer to BF16

@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Decode engine (Phases 3-4): BF16 dense weights, 1..N GPUs with a layer split,
 // routed experts in pinned host memory with a per-GPU static VRAM expert cache.
 // Batch 1, one token per forward; the prompt is fed token by token.

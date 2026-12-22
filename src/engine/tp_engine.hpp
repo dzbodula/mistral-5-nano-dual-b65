@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Tensor-parallel decode + speculative MTP engine on 2 Intel Arc Pro Battlemage GPUs (`--tp`).
 //
 // Features:

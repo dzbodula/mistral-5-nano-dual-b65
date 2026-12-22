@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Sparse MQA attention (DSA-style) for one layer: decode (1 token) or a prefill chunk of M
 // consecutive query tokens.
 //

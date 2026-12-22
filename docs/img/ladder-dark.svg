@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 302" width="760" height="302" role="img" aria-label="Writing speed after each group of changes">
+<rect width="760" height="302" fill="#0d1117"/>
+<text x="16.0" y="28.0" fill="#efefef" font-size="17" text-anchor="start" font-weight="600" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Writing speed after each group of changes</text>
+<text x="16.0" y="49.0" fill="#9c9c9c" font-size="13" text-anchor="start" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">tokens per second, ten mixed prompts, two Arc Pro B65, one request at a time</text>
+<path d="M330,68V288" stroke="#30363d" stroke-width="1"/>
+<text x="318.0" y="87.5" fill="#efefef" font-size="13" text-anchor="end" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Starting point: both cards on every layer</text>
+<path d="M330.0,74.0h209.0q4,0 4,4v10.0q0,4 -4,4h-209.0z" fill="#338ced"/>
+<text x="551.0" y="87.5" fill="#efefef" font-size="13" text-anchor="start" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">147</text>
+<text x="318.0" y="123.5" fill="#efefef" font-size="13" text-anchor="end" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Kernels rewritten for 20 cores</text>
+<path d="M330.0,110.0h278.5q4,0 4,4v10.0q0,4 -4,4h-278.5z" fill="#338ced"/>
+<text x="620.5" y="123.5" fill="#efefef" font-size="13" text-anchor="start" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">195</text>
+<text x="318.0" y="159.5" fill="#efefef" font-size="13" text-anchor="end" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">4-bit draft head, two-pass output head</text>
+<path d="M330.0,146.0h296.0q4,0 4,4v10.0q0,4 -4,4h-296.0z" fill="#338ced"/>
+<text x="638.0" y="159.5" fill="#efefef" font-size="13" text-anchor="start" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">207</text>
+<text x="318.0" y="195.5" fill="#efefef" font-size="13" text-anchor="end" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Small steps fused</text>
+<path d="M330.0,182.0h319.9q4,0 4,4v10.0q0,4 -4,4h-319.9z" fill="#338ced"/>
+<text x="661.9" y="195.5" fill="#efefef" font-size="13" text-anchor="start" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">223</text>
+<text x="318.0" y="231.5" fill="#efefef" font-size="13" text-anchor="end" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Draft depth from the drafter's confidence</text>
+<path d="M330.0,218.0h330.8q4,0 4,4v10.0q0,4 -4,4h-330.8z" fill="#338ced"/>
+<text x="672.8" y="231.5" fill="#efefef" font-size="13" text-anchor="start" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">231</text>
+<text x="318.0" y="267.5" fill="#efefef" font-size="13" text-anchor="end" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Release</text>
+<path d="M330.0,254.0h336.0q4,0 4,4v10.0q0,4 -4,4h-336.0z" fill="#338ced"/>
+<text x="678.0" y="267.5" fill="#efefef" font-size="13" text-anchor="start" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">234</text>
+</svg>

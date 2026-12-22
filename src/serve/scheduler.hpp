@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Continuous-batching scheduler for multi-session serving (docs/design.md, "Scheduler").
 //
 // One scheduler thread owns the Engine. Requests are admitted into GDP state slots ("sessions")

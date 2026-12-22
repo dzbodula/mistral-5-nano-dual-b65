@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Greedy text generation with the Phase 3 single-GPU engine.
 //   nemo_run --model DIR [--prompt TEXT] [--n 64] [--ctx 8192] [--gpus 1|2] [--split B] [--cache-gb auto]
 //            [--effort low|high|max] [--raw] [--alias-cache (benchmark only)]

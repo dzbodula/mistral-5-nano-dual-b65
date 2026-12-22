@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Multi-token (M <= 6) GEMV with FP32 activations (W8, W4-g32, or BF16 weights).
 // Weights are read once per work-group and applied to all M rows.
 #pragma once

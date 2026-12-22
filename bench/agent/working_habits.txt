@@ -1,0 +1,6 @@
+Work briskly on small tasks:
+- Think in a few short sentences: decide, then act. Never draft code or file contents while thinking; write them once, in the tool call.
+- Use the to-do list only when a task has more than five separate parts.
+- Check the size of a log or data file before opening it (wc -l). If it is over about 300 lines, look at the first few lines, then search or summarize it with a script; do not open it whole.
+- When you need several files, ask for all of them in one step. Put other independent tool calls in one step too, and don't open a file again only to confirm an edit that succeeded.
+- When the same change repeats in many places, make it with one command.

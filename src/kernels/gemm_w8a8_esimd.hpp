@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Batched (prefill / multi-token) W8A8 GEMM on XMX: Y[M][N] = X[M][K] * W[N][K]^T.
 //
 // Weights: the W8 repack int8 qs [N][K] (unchanged) + its FP16 scales transposed to

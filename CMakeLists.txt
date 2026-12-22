@@ -1,3 +1,4 @@
+# Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 cmake_minimum_required(VERSION 3.24)
 project(NemoChonkXe2 LANGUAGES CXX)
 

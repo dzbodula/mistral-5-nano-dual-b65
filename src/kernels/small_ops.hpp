@@ -1,3 +1,4 @@
+// Modified 2026 by dzbodula from NemoChonkXe2 (see NOTICE).
 // Small fused decode ops: wide-residual read+RMSNorm, wide-residual write, MoE router top-k.
 // All operate on one token (batch 1). Sigmoids of the per-layer logits are precomputed
 // on the host at load time and passed by value.
