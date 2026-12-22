@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 302" width="760" height="302" role="img" aria-label="Writing speed after each group of changes">
 <rect width="760" height="302" fill="#0d1117"/>
 <text x="16.0" y="28.0" fill="#efefef" font-size="17" text-anchor="start" font-weight="600" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Writing speed after each group of changes</text>
-<text x="16.0" y="49.0" fill="#9c9c9c" font-size="13" text-anchor="start" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">tokens per second, ten mixed prompts, two Arc Pro B65, one request at a time</text>
+<text x="16.0" y="49.0" fill="#9c9c9c" font-size="13" text-anchor="start" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">tokens per second inside the engine, greedy, on the ten prompts used for tuning</text>
 <path d="M330,68V288" stroke="#30363d" stroke-width="1"/>
 <text x="318.0" y="87.5" fill="#efefef" font-size="13" text-anchor="end" font-weight="400" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif">Starting point: both cards on every layer</text>
 <path d="M330.0,74.0h209.0q4,0 4,4v10.0q0,4 -4,4h-209.0z" fill="#338ced"/>

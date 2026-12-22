@@ -15,6 +15,19 @@ did. Each check was proven beforehand: it refuses the untouched project and acce
 (`qwen4-35b-a3b-uncensored-w8`) on the [B-Line](https://github.com/nxtlvlyt/b-line) engine, which writes much faster: it is the model this workstation used before. Both run at low
 reasoning effort with a 131,072-token context, with the same harness, jobs, limits and extra instruction.
 
+**The jobs.** Each request is a paragraph to a page of plain English; the full texts are in `bench/agent/jobs_*.py`.
+
+| Everyday, set A | | Everyday, set B | | Hard | |
+|---|---|---|---|---|---|
+| `bugfix` | fix the code so failing tests pass | `dates` | fix date bugs behind failing tests | `calc` | write an expression evaluator with exact error positions |
+| `feature` | add three commands to a notes tool | `flags` | add two options that work together | `cache` | find and fix every way a cache breaks its documentation |
+| `rename` | rename a function across code, tests and docs | `ports` | change one port everywhere, and only that one | `patch` | write a tool that applies unified diffs |
+| `logs` | find the slow request and its cause in a log | `merge` | merge three layers of settings | `recur` | compute repeating calendar dates across time zones |
+| `scratch` | write a Markdown-to-CSV converter with tests | `readme` | bring an options table up to date with the code | `fast` | make a report that takes hours run in 5 seconds, same output |
+| `helpers` | split work between two subagents | `dead` | find functions nobody calls | `stream` | write an incremental event-stream parser |
+| `big` | read eight long files completely | `move` | move functions to a new module, fix every import | `reserve` | add stock reservations to a package with a database |
+| | | | | `bisect` | find the commit that broke prices, then fix the bug |
+
 | Jobs | Model | Right | Mean score | Seconds for all jobs, average (each round) | Malformed tool calls |
 |---|---|---|---|---|---|
 | Everyday, set A (7 jobs) | Mistral 5 Nano, note | **20 of 21** | 95.2% | **99** (94, 105, 97) | 0 of 215 |
@@ -28,9 +41,9 @@ reasoning effort with a 131,072-token context, with the same harness, jobs, limi
 
 "note" means the few lines of [working_habits.txt](../bench/agent/working_habits.txt) are added to the system prompt.
 
-**easy_a**: seconds per job, average over the rounds (share of the checks passed when below 100%)
+**Everyday, set A**: seconds per job, average over the rounds (share of the checks passed when below 100%)
 
-| Job | mistral-note | qwen-note |
+| Job | Mistral, note | Qwen, note |
 |---|---|---|
 | bugfix | 11 | 15 |
 | feature | 15 | 8 |
@@ -40,9 +53,9 @@ reasoning effort with a 131,072-token context, with the same harness, jobs, limi
 | helpers | 13 | 9 |
 | big | 16 | 13 |
 
-**easy_b**: seconds per job, average over the rounds (share of the checks passed when below 100%)
+**Everyday, set B**: seconds per job, average over the rounds (share of the checks passed when below 100%)
 
-| Job | mistral | mistral-note | qwen | qwen-note |
+| Job | Mistral | Mistral, note | Qwen | Qwen, note |
 |---|---|---|---|---|
 | dates | 8 | 6 | 7 | 6 |
 | flags | 7 | 7 | 5 | 5 |
@@ -52,9 +65,9 @@ reasoning effort with a 131,072-token context, with the same harness, jobs, limi
 | dead | 9 | 6 | 8 | 10 |
 | move | 11 | 8 | 6 | 5 |
 
-**hard**: seconds per job, average over the rounds (share of the checks passed when below 100%)
+**Hard**: seconds per job, average over the rounds (share of the checks passed when below 100%)
 
-| Job | mistral-note | qwen-note |
+| Job | Mistral, note | Qwen, note |
 |---|---|---|
 | calc | 116 | 178, stopped at the limit 1× |
 | cache | 102 | 108 |
@@ -118,6 +131,8 @@ Inside the engine (`m5_bench --jobs`, greedy, up to 1,300 tokens per answer):
 | Ten standard prompts, used while tuning (`standard.jobs`) | 234.5 |
 | Ten held-out prompts (`heldout.jobs`) | **216.6** |
 | Standard prompts, the older kernels in the same build (`M5_OLD=1`) | 143.0 |
+
+A fresh clone, built and started with the commands of the README, gave 203 tokens/s (median of 10 answers) with compute runtime 26.44 and 201 with the 26.35 that Ubuntu 26.04 ships.
 
 The step-by-step history of these numbers is in [how-it-works.md](how-it-works.md).
 

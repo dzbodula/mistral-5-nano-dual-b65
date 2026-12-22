@@ -8,13 +8,16 @@ This is a modified copy of [NemoChonkXe2](https://github.com/wiesion/NemoChonkXe
 
 | Two Arc Pro B65, one request at a time | |
 |---|---|
-| Writing, over HTTP with the model card's sampling | **206 tokens/s** (median of 30 answers) |
+| Writing, over HTTP with the model card's sampling (temperature 1) | **206 tokens/s** (median of 30 answers) |
 | Writing, prompts nothing was tuned on | **217 tokens/s** |
 | Reading a prompt of 8,000 tokens | **1.62 s** (4,847 tokens/s) |
 | Next step of an agent, conversation kept | 0.04–0.1 s to the first token |
 | Accuracy against full precision, public text | perplexity +0.04%, same top word 98% |
 | Memory | 27 GB per card, 2.1 GB of main memory |
 | Hard coding jobs finished right | **19 of 24** (Qwen4 35B on the same cards: 17 of 24) |
+
+The closest public result for this model on the same two cards is [116 tokens/s](https://github.com/SergiioB/xe-serve/issues/210), with the same sampling and answer length
+but other prompts and drivers ([how they compare](docs/benchmarks.md#speed)).
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/ladder-dark.svg"><img src="docs/img/ladder-light.svg" alt="Writing speed after each group of changes"></picture>
 
@@ -54,7 +57,7 @@ The full story, with what each step was worth and what didn't work: [docs/how-it
 ## Quick start
 
 You need two Intel Arc cards with 32 GB (measured on the B65), Linux with the `xe` driver, Intel oneAPI 2026.2 or newer with `ocloc`, 16 GB of free main memory
-and the model (63 GB). Measured with compute runtime 26.44 and Level Zero loader 1.34.
+and the model (63 GB). The driver packages of Ubuntu 26.04 are enough (compute runtime 26.35); the numbers above were measured with 26.44, and a check with both gave the same speed.
 
 ```bash
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ~/models/NemoChonk-Nano

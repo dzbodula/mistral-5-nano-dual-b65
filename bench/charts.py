@@ -69,7 +69,7 @@ def main():
     bars(
         "ladder",
         "Writing speed after each group of changes",
-        "tokens per second, ten mixed prompts, two Arc Pro B65, one request at a time",
+        "tokens per second inside the engine, greedy, on the ten prompts used for tuning",
         [(label, [v]) for label, v in LADDER["writing"]],
         ["this engine"],
         "",
