@@ -29,6 +29,7 @@
 
 #include "engine/engine.hpp"
 #include "serve/prefix_cache.hpp"
+#include "serve/sampling.hpp"
 #include "serve/tool_guard.hpp"
 #include "tokenizer/tekken.hpp"
 #include "serve/voice_watch.hpp"
@@ -39,6 +40,7 @@ namespace nemo {
 class Engine;
 
 using ToolGuard = ToolGuardT<TekkenTokenizer>;
+using ThinkLimit = ThinkLimitT<TekkenTokenizer>;
 
 struct GenResult {
     std::string finish;  // "stop", "length", "cancelled", "error: ..."
@@ -49,15 +51,6 @@ struct GenResult {
     int preemptions = 0;
 };
 
-// Sampling over the candidates the engine returns (p >= max(min_p, 1e-4) x p_max, at most 2048
-// tokens): temperature 0 = greedy.
-struct SampleParams {
-    float temperature = 0.f, top_p = 1.f, min_p = 0.f;
-    int top_k = 0;
-    bool has_seed = false;
-    uint64_t seed = 0;
-};
-
 struct GenRequest {
     std::vector<int32_t> prompt;
     SampleParams sample;
@@ -66,6 +59,8 @@ struct GenRequest {
     int max_tokens = 256;
     std::vector<int32_t> stop_tokens;  // generation ends on any of these (not passed to on_token)
     int32_t ban_token = -1;            // never generated (tool calls while tools are off)
+    float tune[4] = {-1.f, -1.f, -1.f, -1.f};  // drafting: alpha, keep, send, copy (see TpPick)
+    std::shared_ptr<ThinkLimit> think;   // ends long stretches of thinking (two-card engine, sampled answers)
     std::shared_ptr<ToolGuard> guard;  // keeps tool calls well formed (two-card engine, sampled answers)
     int priority = 0;                  // higher is scheduled first and preempted last
     int prefix_hint = 0;               // end of a prefix other requests likely share (system prompt + tools): checkpoint there
@@ -169,6 +164,7 @@ private:
     bool evict_resident(int keep_slot = -1);  // LRU; false if none
     int32_t pick(Req& r, int mb, int row, int32_t greedy);
     int32_t pick_from(Req& r, std::vector<std::pair<int32_t, float>>& cand, int32_t greedy);
+    int32_t couple_from(Req& r, std::vector<std::pair<int32_t, float>>& cand, int32_t greedy, int32_t draft, const std::vector<std::pair<int32_t, float>>& rd);
     bool prefill_images(Req& r);
     bool step();
     bool step_tp();

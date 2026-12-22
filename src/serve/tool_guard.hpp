@@ -172,4 +172,25 @@ private:
     JsonPrefix json_;
 };
 
+// Ends one stretch of thinking once it is `soft` tokens long, at the next line break, or after `soft + slack` tokens wherever it is.
+template <class Tok> class ThinkLimitT {
+public:
+    ThinkLimitT(const Tok& t, int soft, int slack = 160) : tok_(t), open_(t.special_id("[THINK]")), close_(t.special_id("[/THINK]")), soft_(soft), hard_(soft + slack) {}
+    int32_t forced() const { return in_ && (n_ >= hard_ || (n_ >= soft_ && line_end_)) ? close_ : -1; }
+    void push(int32_t t) {
+        if (t == open_) { in_ = true; n_ = 0; line_end_ = false; }
+        else if (t < tok_.num_special()) in_ = false;
+        else if (in_) {
+            ++n_;
+            if (n_ >= soft_) { const std::string b = tok_.token_bytes(t); line_end_ = !b.empty() && b.back() == '\n'; }
+        }
+    }
+
+private:
+    const Tok& tok_;
+    int32_t open_, close_;
+    int soft_, hard_, n_ = 0;
+    bool in_ = false, line_end_ = false;
+};
+
 }  // namespace nemo

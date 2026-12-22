@@ -29,6 +29,10 @@ struct SpecStats;
 struct TpPick {
     float temperature = 1.f, pfloor = 1e-4f;
     std::function<int32_t(std::vector<std::pair<int32_t, float>>&, int32_t greedy)> pick;
+    // Drafts drawn at random: couple() returns the draft with probability min(1, p/r) and else a draw from what p has above r, which is a draw from p.
+    std::function<int32_t(std::vector<std::pair<int32_t, float>>&, int32_t greedy, int32_t draft, const std::vector<std::pair<int32_t, float>>& r)> couple;
+    std::function<double()> uniform;
+    float alpha = -1.f, keep = -1.f, send = -1.f, copy = -1.f;  // >= 0: instead of the engine's own settings (tuning)
 };
 
 class TpEngine {

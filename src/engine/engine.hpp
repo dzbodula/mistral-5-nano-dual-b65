@@ -30,6 +30,8 @@
 
 namespace nemo {
 
+struct TpPick;  // tp_engine.hpp
+
 namespace cpu {
 class ThreadPool;
 }
@@ -72,6 +74,7 @@ struct EngineOptions {
 };
 
 struct SpecStats {
+    int64_t lookups = 0;  // rounds drafted by copying earlier text
     long rounds = 0, drafted = 0, accepted = 0, emitted = 0;
     double ms_draft = 0, ms_verify = 0;
     long depth_hist[5] = {0, 0, 0, 0, 0};
@@ -106,6 +109,7 @@ public:
     // element is the next round's tn). Greedy acceptance.
     std::vector<int32_t> spec_round(int32_t tn);
     // Tensor-parallel engine: the same round with tokens drawn by pick(candidates, greedy) instead of the argmax (see TpPick).
+    std::vector<int32_t> spec_round_sampled(int32_t tn, const TpPick& pick);
     std::vector<int32_t> spec_round_sampled(int32_t tn, float temperature, float pfloor, const std::function<int32_t(std::vector<std::pair<int32_t, float>>&, int32_t)>& pick);
     bool can_sample_spec() const;
     // Multi-session MTP (sessions > 1): one speculative round for session s, which must not be in

@@ -174,13 +174,18 @@ inline sycl::event argmax_rescore(sycl::queue& q, const float* logits, int n, in
 
 // Draft argmax over x[0..n) (n = 64 * 512 = 32768 per card) with what the host needs for its softmax probability:
 // host_key: the usual key; host_sum: sum_i exp(x_i - max x).
-inline sycl::event argmax_sum(sycl::queue& q, const float* x, int n, int offset, uint64_t* host_key, float* host_sum) {
+// host_cand / host_n (optional): up to kMaxDraftCand ids whose logit is within kDraftDelta of this card's best, as (logit bits << 32 | id), in no order.
+constexpr int kMaxDraftCand = 32;
+constexpr float kDraftDelta = 4.6f;  // 1 % of the best
+inline sycl::event argmax_sum(sycl::queue& q, const float* x, int n, int offset, uint64_t* host_key, float* host_sum, uint64_t* host_cand = nullptr, int32_t* host_n = nullptr) {
     namespace esimd = sycl::ext::intel::esimd;
     constexpr int WG = 64, B = 128;
     const int nb = n / (WG * B);
     return q.parallel_for(sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<WG * 12>();
+        constexpr uint32_t OCN = WG * 12;
+        esimd::slm_init<WG * 12 + 16>();
         const int lid = int(it.get_local_id(0));
+        if (lid == 0) esimd::slm_scalar_store<int32_t>(OCN, 0);
         const float* L = x + size_t(lid) * nb * B;
         constexpr auto AL = esimd::properties{esimd::alignment<16>};
         float best = -1e30f;
@@ -210,6 +215,18 @@ inline sycl::event argmax_sum(sycl::queue& q, const float* x, int n, int offset,
         for (int i = 0; i < nb; ++i) {
             esimd::simd<float, B> v = esimd::block_load<float, B>(L + i * B, AL);
             sum += esimd::reduce<float>(esimd::simd<float, B>(esimd::exp(esimd::simd<float, B>(v - mx))), std::plus<>());
+            if (!host_cand) continue;
+            for (int s = 0; s < B; s += 32) {
+                uint32_t bits = esimd::pack_mask(esimd::simd_mask<32>(v.select<32, 1>(s) >= mx - kDraftDelta));
+                while (bits) {
+                    const int j = int(esimd::fbl(bits));
+                    bits &= bits - 1;
+                    esimd::simd<int32_t, 1> slot = esimd::slm_atomic_update<esimd::atomic_op::inc, int32_t, 1>(esimd::simd<uint32_t, 1>(OCN), esimd::simd_mask<1>(1));
+                    const int sl = slot[0];
+                    const float val = v[s + j];
+                    if (sl < kMaxDraftCand) host_cand[sl] = (uint64_t(sycl::bit_cast<uint32_t>(val)) << 32) | uint32_t(lid * nb * B + i * B + s + j + offset);
+                }
+            }
         }
         esimd::slm_scalar_store<float>(uint32_t(WG * 8 + lid * 4), sum);
         esimd::barrier();
@@ -218,6 +235,7 @@ inline sycl::event argmax_sum(sycl::queue& q, const float* x, int n, int offset,
             lo.merge(0u, hi != mu);
             *host_key = (uint64_t(mu) << 32) | esimd::hmax<uint32_t>(lo);
             *host_sum = esimd::reduce<float>(esimd::slm_block_load<float, 64>(WG * 8), std::plus<>());
+            if (host_n) *host_n = esimd::slm_scalar_load<int32_t>(OCN);
         }
     });
 }

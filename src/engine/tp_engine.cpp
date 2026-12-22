@@ -1,3 +1,4 @@
+#include <level_zero/ze_api.h>
 #include "engine/tp_engine.hpp"
 
 #include <fcntl.h>
@@ -36,6 +37,7 @@
 #include "model/safetensors.hpp"
 #include "runtime/expert_store.hpp"
 #include "runtime/kv_pool.hpp"
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 namespace nemo {
 
@@ -47,6 +49,14 @@ using GL = gdp::Layout<NHG>;
 constexpr int kAttnRows = NHA * k::mqa::kD + 2 * k::mqa::kD + k::mqa::kIdxD + k::mqa::kIdxHeads;  // 2692
 constexpr int kRed = D + 768;             // 3840: shared partial (3072) | routed latent partial (768)
 constexpr int kMaxM = k::tp::kMaxRows;    // 16 (supports linear MTP + up to 12-node Draft Tree!)
+// Lets the other card read and write one allocation of this card (nothing else is mapped across).
+void share_with_peer(void* p, size_t bytes, sycl::queue& owner, sycl::queue& peer) {
+    const auto ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(owner.get_context());
+    const auto dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(peer.get_device());
+    const ze_result_t r = zeContextMakeMemoryResident(ctx, dev, p, bytes);
+    if (r != ZE_RESULT_SUCCESS) throw std::runtime_error("sharing the mailbox with the other card failed (" + std::to_string(int(r)) + ")");
+}
+
 constexpr int kMailSlots = 96;            // >= 72 trunk + 8 MTP all-reduces per graph
 
 float sigm(float x) { return 1.f / (1.f + std::exp(-x)); }
@@ -383,6 +393,18 @@ struct TpEngine::Impl {
     const TpPick* pick = nullptr;  // set during a sampled round
     int32_t ban = -1;              // token the output head may not choose
     float* mtp_sum_host = nullptr;  // [2] sum of exp(logit - max) per card
+    uint64_t* mtp_cand_host = nullptr;  // [2][kMaxDraftCand] close runners-up of the last draft
+    int32_t* mtp_candn_host = nullptr;  // [2]
+    std::vector<std::pair<int32_t, float>> draft_q;  // the last draft step: tokens and the drafter's probabilities, the best first
+    size_t mail_cap = 0;            // words in each mailbox
+    int wide_rows() const { const int P = std::getenv("M5_WIDE") ? std::atoi(std::getenv("M5_WIDE")) : 1024; return std::clamp(P, 0, opt.ctx); }
+    int copy_min = 0;               // sampled answers: draft by copying what followed the last time these many tokens appeared (0 = off)
+    static constexpr int kCopyMax = 11;
+    bool find_copy(int min_len, size_t& at, int& len) const;
+    double t_record = 0;            // recording graphs, ms
+    int n_record = 0;
+    float couple_alpha = 0.f;       // sampled answers: drafts are drawn from q^alpha (0 = always the best one)
+    std::FILE* couple_log = nullptr;
     float draft_p = 0.f;            // softmax probability of the last draft
     // Depth from the drafter's confidence: go on while the product of the probabilities so far is >= keep, verify only the drafts whose product is >= send.
     float conf_keep = 0.5f, conf_send = 0.35f;
@@ -408,7 +430,7 @@ struct TpEngine::Impl {
     // Saved recurrent states along the current conversation, in pinned host memory (the attention cache itself is kept by position)
     struct Ckpt { int pos; int slot; };
     static constexpr int kCkpts = 16;     // per conversation
-    static constexpr int kCkptSlots = 96; // in all
+    static constexpr int kCkptSlots = 32; // in all: ~125 MB of main memory each
     static constexpr int kSaved = 24;
     std::vector<Ckpt> ckpts;            // ascending positions, all on the path hist[0 .. pos)
     std::vector<std::array<float*, 2>> ck_mem;
@@ -759,9 +781,11 @@ void TpEngine::Impl::load() {
         d.mqs = std::make_unique<k::MqaScratch>(k::MqaScratch::alloc(*d.q, opt.ctx, kMaxM, size_t(kMaxM) * opt.ctx));
 
         // P2P / host self-flagging mailbox
-        const size_t mail_words = size_t(kMailSlots) * kMaxM * k::tp::kMaxReduce;
+        // room for four prompt-chunk exchanges, whatever the chunk size
+        const size_t mail_words = mail_cap = std::max(size_t(kMailSlots) * kMaxM * k::tp::kMaxReduce, size_t(4) * size_t(wide_rows()) * kRed / 2);
         if (d.mail_is_p2p) {
             d.mail_inbox = d.dev<uint32_t>(mail_words);
+            share_with_peer(d.mail_inbox, mail_words * sizeof(uint32_t), *d.q, *dv[&d == &dv[0] ? 1 : 0].q);
         } else {
             d.mail_inbox = d.host<uint32_t>(mail_words);
         }
@@ -783,7 +807,7 @@ void TpEngine::Impl::load() {
         read_tensor(ck, t, embed_host);
     }
     {
-        const int P = std::getenv("M5_WIDE") ? std::atoi(std::getenv("M5_WIDE")) : 1024;
+        const int P = wide_rows();
         const bool ok = m5_fast() && w8 && opt.tp_w8_router && !w4_ffn && !w4_dense && use_mail && dv[0].mail_is_p2p && cfg.experts_per_tok == 10;
         if (P >= 32 && ok) {
             for (int g = 0; g < 2; ++g) {
@@ -812,6 +836,12 @@ void TpEngine::Impl::load() {
     key_host = dv[0].host<uint64_t>(64);
     mtp_key_host = dv[0].host<uint64_t>(32);
     mtp_sum_host = dv[0].host<float>(16);
+    mtp_cand_host = dv[0].host<uint64_t>(2 * k::kMaxDraftCand);
+    mtp_candn_host = dv[0].host<int32_t>(16);
+    mtp_candn_host[0] = mtp_candn_host[1] = 0;
+    if (const char* e = std::getenv("M5_COPY")) copy_min = std::atoi(e);
+    if (const char* e = std::getenv("M5_ALPHA")) couple_alpha = float(std::atof(e));
+    if (const char* e = std::getenv("M5_COUPLE_LOG")) couple_log = std::fopen(e, "w");
     samp_delta = dv[0].host<float>(16);
     for (int g = 0; g < 2; ++g) {
         cand_host[g] = dv[0].host<uint64_t>(size_t(kMaxM) * k::kMaxCand);
@@ -1007,13 +1037,9 @@ TpEngine::TpEngine(const std::vector<sycl::queue*>& queues, const std::string& m
         auto d0 = queues[0]->get_device();
         auto d1 = queues[1]->get_device();
         if (d0.ext_oneapi_can_access_peer(d1, sycl::ext::oneapi::peer_access::access_supported)) {
-            try {
-                d0.ext_oneapi_enable_peer_access(d1);
-                d1.ext_oneapi_enable_peer_access(d0);
-                p2p = true;
-            } catch (...) {
-                p2p = false;
-            }
+            // Only the mailboxes are shared (share_with_peer). enable_peer_access would map every allocation, 57 GB of weights, on the other card
+            // too, and beyond ~16 GB per card Linux backs those mappings with main memory (26 GB: the machine ran out on 2026-12-21).
+            p2p = true;
         }
     }
     m.dv[0].mail_is_p2p = p2p;
@@ -1458,7 +1484,7 @@ void TpEngine::Impl::submit_mtp(int g, int M, int ngrid, bool do_logits, bool us
     if (top2) {
         P("mtp lm head", k::top2_key_rows(q, log_ptr, vhalf, vhalf, g * vhalf, n_out, d.argmax_part, mtp_key_host + g * 16));
     } else if (n_out == 1 && m5_fast() && vhalf % 8192 == 0) {
-        P("mtp lm head", k::argmax_sum(q, log_ptr, vhalf, g * vhalf, mtp_key_host + g * 16, mtp_sum_host + g));
+        P("mtp lm head", k::argmax_sum(q, log_ptr, vhalf, g * vhalf, mtp_key_host + g * 16, mtp_sum_host + g, mtp_cand_host + g * k::kMaxDraftCand, mtp_candn_host + g));
     } else if (n_out == 1) {
         P("mtp lm head", k::argmax_key(q, log_ptr, vhalf, g * vhalf, d.argmax_part, mtp_key_host + g * 16));
     } else {
@@ -1485,6 +1511,7 @@ void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tre
         const auto gkey = std::make_tuple(M, ngrid, ((ban + 1) << 4) | (int(pick != nullptr) << 3) | (int(full_head) << 2) | (int(save_snap) << 1) | int(use_tree));
         auto it = graphs.find(gkey);
         if (it == graphs.end()) {
+            const double t_rec = now_ms_tp();
             std::vector<ExecGraph> arr;
             for (int g = 0; g < 2; ++g) {
                 sycl::queue& q = *dv[g].q;
@@ -1495,6 +1522,8 @@ void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tre
                 arr.push_back(gr.finalize());
             }
             it = graphs.emplace(gkey, std::move(arr)).first;
+            t_record += now_ms_tp() - t_rec;
+            if (++n_record % 20 == 0) std::fprintf(stderr, "[tp] %d command lists recorded in %.0f ms\n", n_record, t_record);
         }
         for (int g = 0; g < 2; ++g) done[g] = dv[g].q->ext_oneapi_graph(it->second[size_t(g)]);
     } else {
@@ -1551,6 +1580,7 @@ void TpEngine::Impl::run_mtp_ex(int M, int p0, bool do_logits, bool use_mtp_h, b
         const auto gkey = std::make_tuple(M, ngrid, flags);
         auto it = mtp_graphs.find(gkey);
         if (it == mtp_graphs.end()) {
+            const double t_rec = now_ms_tp();
             std::vector<ExecGraph> arr;
             for (int g = 0; g < 2; ++g) {
                 sycl::queue& q = *dv[g].q;
@@ -1561,6 +1591,8 @@ void TpEngine::Impl::run_mtp_ex(int M, int p0, bool do_logits, bool use_mtp_h, b
                 arr.push_back(gr.finalize());
             }
             it = mtp_graphs.emplace(gkey, std::move(arr)).first;
+            t_record += now_ms_tp() - t_rec;
+            if (++n_record % 20 == 0) std::fprintf(stderr, "[tp] %d command lists recorded in %.0f ms\n", n_record, t_record);
         }
         for (int g = 0; g < 2; ++g) done[g] = dv[g].q->ext_oneapi_graph(it->second[size_t(g)]);
     } else {
@@ -1598,6 +1630,14 @@ void TpEngine::Impl::run_mtp_ex(int M, int p0, bool do_logits, bool use_mtp_h, b
                 auto val = [](uint64_t ky) { const uint32_t u = uint32_t(ky >> 32); return sycl::bit_cast<float>((u & 0x80000000u) ? (u & 0x7FFFFFFFu) : ~u); };
                 const float m0 = val(mtp_key_host[0]), m1 = val(mtp_key_host[16]), mx = std::max(m0, m1);
                 draft_p = 1.f / (mtp_sum_host[0] * std::exp(m0 - mx) + mtp_sum_host[1] * std::exp(m1 - mx));
+                draft_q.assign(1, {top1_out[r], draft_p});
+                for (int g = 0; g < 2; ++g)
+                    for (int i = 0; i < std::min(mtp_candn_host[g], k::kMaxDraftCand); ++i) {
+                        const uint64_t c = mtp_cand_host[g * k::kMaxDraftCand + i];
+                        const float l = sycl::bit_cast<float>(uint32_t(c >> 32));
+                        if (int32_t(uint32_t(c)) != top1_out[r] && l >= mx - k::kDraftDelta) draft_q.push_back({int32_t(uint32_t(c)), draft_p * std::exp(l - mx)});
+                    }
+                std::sort(draft_q.begin() + 1, draft_q.end(), [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
             }
         }
     }
@@ -1622,6 +1662,23 @@ int TpEngine::Impl::choose_depth() const {
         }
     }
     return best;
+}
+
+// The longest earlier match of the last tokens (at least min_len, at most 32; the latest of equals): hist[at] is what followed it.
+bool TpEngine::Impl::find_copy(int min_len, size_t& at, int& len) const {
+    const int32_t* h = hist.data();
+    const size_t n = hist.size();
+    if (n < size_t(min_len) + 1) return false;
+    const int32_t last = h[n - 1], prev = h[n - 2];
+    len = 0;
+    for (size_t e = n - 1; e > size_t(min_len); --e) {  // the match ends at e - 1
+        if (h[e - 1] != last || h[e - 2] != prev) continue;
+        int L = 2;
+        while (L < 32 && size_t(L) < e && h[e - 1 - size_t(L)] == h[n - 1 - size_t(L)]) ++L;
+        if (L > len) len = L, at = e;
+        if (L == 32) break;
+    }
+    return len >= min_len;
 }
 
 std::vector<int32_t> TpEngine::Impl::suffix_lookup(int max_d) const {
@@ -1968,7 +2025,7 @@ int TpEngine::Impl::submit_wide(int g, const int32_t* toks, int M, int base, int
     P("w misc", q.parallel_for(sycl::range<1>(size_t(M)), [=](sycl::id<1> i) { nrow[i] = base + 1 + int(i[0]); }));
     P("w misc", k::embed_wide(q, embed_host, toks, w.S, D, M));
 
-    const size_t words = size_t(w.P) * kRed / 2, ring = std::min<size_t>(4, size_t(kMailSlots) * kMaxM * k::tp::kMaxReduce / words);
+    const size_t words = size_t(w.P) * kRed / 2, ring = std::min<size_t>(4, mail_cap / words);
     if (ring < 3) throw std::runtime_error("tp: prompt chunk too large for the mailbox");
     int red = 0;
     auto AR = [&](float* x, int n, int ld) {
@@ -2451,7 +2508,7 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
     if (m.opt.tp_tree >= 5) return m.spec_round_tree(tn);
     const int maxD = std::clamp(m.opt.mtp, 1, 7);
     const int n = m.pos;
-    if (n + maxD + 1 > m.opt.ctx) throw std::runtime_error("context full");
+    if (n + (m.pick ? Impl::kCopyMax : maxD) + 1 > m.opt.ctx) throw std::runtime_error("context full");
 
     // Append tn temporarily for suffix lookup
     m.hist.push_back(tn);
@@ -2459,6 +2516,28 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
     const double t0 = now_ms_tp();
     std::vector<int32_t> drafts;
     std::vector<float> ps;
+    std::vector<std::vector<std::pair<int32_t, float>>> rs, qs;  // per draft: the distribution it was drawn from; the drafter's own
+    const float alpha = m.pick && m.pick->alpha >= 0 ? m.pick->alpha : m.couple_alpha;
+    const float conf_keep = m.pick && m.pick->keep >= 0 ? m.pick->keep : m.conf_keep, conf_send = m.pick && m.pick->send >= 0 ? m.pick->send : m.conf_send;
+    const bool drawn = m.pick && m.pick->couple && alpha > 0.f && m5_fast();
+    // The draft of the step just run, and the chance that it stays (the overlap of the drafter's distribution with the one drawn from)
+    auto next_draft = [&](int32_t best) -> int32_t {
+        if (!drawn) { ps.push_back(m.draft_p); return best; }
+        const float a = alpha / std::max(0.05f, m.pick->temperature);
+        auto r = m.draft_q;
+        double z = 0, zt = 0, keep = 0;
+        for (auto& x : r) zt += std::pow(double(x.second), 1.0 / std::max(0.05f, m.pick->temperature)), x.second = float(std::pow(double(x.second) / m.draft_p, double(a))), z += x.second;
+        for (auto& x : r) x.second = float(x.second / z);
+        for (size_t i = 0; i < r.size(); ++i) keep += std::min(double(r[i].second), m.pick->temperature == 1.f ? double(m.draft_q[i].second) : std::pow(double(m.draft_q[i].second), 1.0 / std::max(0.05f, m.pick->temperature)) / zt);
+        double u = m.pick->uniform();
+        size_t at = 0;
+        while (at + 1 < r.size() && u >= r[at].second) u -= r[at++].second;
+        ps.push_back(float(keep));
+        const int32_t t = r[at].first;
+        rs.push_back(std::move(r));
+        if (m.couple_log) qs.push_back(m.draft_q);
+        return t;
+    };
 
     // 1) Try 100% lossless N-gram suffix copy lookup first!
     auto lk = m.suffix_lookup(maxD);
@@ -2474,20 +2553,38 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
         for (int i = 0; i < m.pend_m - 1; ++i) m.mtp_tok_host[i] = m.pend_tok[size_t(i)];
         m.mtp_tok_host[m.pend_m - 1] = tn;
         const int32_t d0 = m.run_mtp(m.pend_m, m.pend_p0, true, false);
-        drafts.push_back(d0);
-        ps.push_back(m.draft_p);
-        float cum = m.draft_p;
+        // Copying: the text so far repeats an earlier stretch and the drafter does not object to its next token
+        const int copy_min = m.pick && m.pick->copy >= 0 ? int(m.pick->copy) : m.copy_min;
+        size_t at = 0;
+        int len = 0;
+        bool copied = false;
+        if (m.pick && copy_min >= 2 && m5_fast() && m.find_copy(copy_min, at, len)) {
+            float q0 = !drawn && d0 == m.hist[at] ? m.draft_p : 0.f;
+            if (drawn) for (const auto& x : m.draft_q) if (x.first == m.hist[at]) q0 = x.second;
+            if (q0 >= 0.25f || len >= 16) {
+                const size_t K = std::min<size_t>(size_t(len < 8 ? 4 : len < 16 ? 7 : Impl::kCopyMax), m.hist.size() - at);
+                for (size_t i = 0; i < K; ++i) {
+                    drafts.push_back(m.hist[at + i]);
+                    if (drawn) rs.push_back(std::vector<std::pair<int32_t, float>>(1, {m.hist[at + i], 1.f}));
+                    ps.push_back(1.f);
+                }
+                copied = true;
+                ++m.spec.lookups;
+            }
+        }
+        if (!copied) drafts.push_back(next_draft(d0));
+        float cum = ps.back();
         // Chained MTP draft steps 1..Dd-1
-        for (int j = 1; j < Dd; ++j) {
-            if (cum < m.conf_keep) break;
+        for (int j = 1; j < Dd && !copied; ++j) {
+            if (cum < conf_keep) break;
             const int p = m.pend_p0 + m.pend_m - 1 + j;
             m.mtp_tok_host[0] = drafts.back();
-            drafts.push_back(m.run_mtp(1, p, true, true));
-            ps.push_back(m.draft_p);
-            cum *= m.draft_p;
+            const int32_t dj = m.run_mtp(1, p, true, true);
+            drafts.push_back(next_draft(dj));
+            cum *= ps.back();
         }
         m.n_draft += long(drafts.size());
-        while (drafts.size() > 1 && cum < m.conf_send) {
+        while (drafts.size() > 1 && cum < conf_send) {
             drafts.pop_back();
             cum /= ps.back();
             ps.pop_back();
@@ -2514,8 +2611,29 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
             const uint64_t* p = m.cand_host[g] + size_t(r) * k::kMaxCand;
             for (int i = 0; i < std::min(m.cand_n[g][r], k::kMaxCand); ++i) c.push_back({int32_t(uint32_t(p[i])), sycl::bit_cast<float>(uint32_t(p[i] >> 32))});
         }
+        if (r < Dd && size_t(r) < rs.size()) return vfy[r] = m.pick->couple(c, vfy[r], drafts[size_t(r)], rs[size_t(r)]);
         return vfy[r] = m.pick->pick(c, vfy[r]);
     };
+    if (m.couple_log && m.pick && !qs.empty()) {  // every row's candidates, for tuning off line
+        std::fprintf(m.couple_log, "R %d %.3f", Dd, t1 - t0);
+        for (int r = 0; r < M; ++r) {
+            std::vector<std::pair<float, int32_t>> c;
+            for (int g = 0; g < 2; ++g)
+                for (int i = 0; i < std::min(m.cand_n[g][r], k::kMaxCand); ++i) {
+                    const uint64_t v = m.cand_host[g][size_t(r) * k::kMaxCand + size_t(i)];
+                    c.push_back({sycl::bit_cast<float>(uint32_t(v >> 32)), int32_t(uint32_t(v))});
+                }
+            std::sort(c.rbegin(), c.rend());
+            std::fprintf(m.couple_log, " | P");
+            for (size_t i = 0; i < std::min<size_t>(c.size(), 40); ++i) std::fprintf(m.couple_log, " %d:%.3f", c[i].second, c[i].first - c[0].first);
+            if (r < Dd) {
+                std::fprintf(m.couple_log, " D %d Q", drafts[size_t(r)]);
+                for (const auto& x : qs[size_t(r)]) std::fprintf(m.couple_log, " %d:%.4f", x.first, x.second);
+            }
+        }
+        std::fprintf(m.couple_log, "\n");
+        std::fflush(m.couple_log);
+    }
     int acc = 0;
     while (acc < Dd && drafts[size_t(acc)] == target(acc)) ++acc;
     if (acc == Dd) target(acc);
@@ -2558,7 +2676,7 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
         std::fflush(m.conf_log);
     }
     constexpr double kEma = 0.1;
-    for (int j = 0; j < std::min(acc + 1, Dd); ++j)
+    for (int j = 0; j < std::min({acc + 1, Dd, 8}); ++j)
         m.spec_p[j] += kEma * ((j < acc ? 1.0 : 0.0) - m.spec_p[j]);
     m.spec.rounds++;
     m.spec.drafted += Dd;
@@ -2566,7 +2684,7 @@ std::vector<int32_t> TpEngine::spec_round(int32_t tn) {
     m.spec.emitted += acc + 1;
     m.spec.ms_draft += (t1 - t0);
     m.spec.ms_verify += (t2 - t1);
-    double& cd = m.spec_cost[Dd - 1];
+    double& cd = m.spec_cost[std::min(Dd, 8) - 1];
     cd = cd > 0.0 ? cd + 0.2 * ((t2 - t0) - cd) : (t2 - t0);
     if (Dd >= 1 && Dd <= 5) m.spec.depth_hist[Dd - 1]++;
     return out;

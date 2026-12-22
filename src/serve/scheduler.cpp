@@ -1,4 +1,5 @@
 #include "serve/scheduler.hpp"
+#include "engine/tp_engine.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -968,40 +969,9 @@ int32_t Scheduler::pick(Req& r, int mb, int row, int32_t greedy) {
     return pick_from(r, c, greedy);
 }
 
-int32_t Scheduler::pick_from(Req& r, std::vector<std::pair<int32_t, float>>& c, int32_t greedy) {
-    const SampleParams& sp = r.g.sample;
-    if (c.empty()) return greedy;
-    std::sort(c.begin(), c.end());  // by token id: the GPU's order is not deterministic
-    float m = -INFINITY;
-    for (auto& x : c) m = std::max(m, x.second);
-    std::vector<std::pair<double, int32_t>> p;  // (probability relative to the max, token)
-    for (auto& x : c) {
-        const double q = std::exp(double(x.second - m) / sp.temperature);
-        if (q >= double(sp.min_p)) p.push_back({q, x.first});
-    }
-    std::stable_sort(p.begin(), p.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (sp.top_k > 0 && int(p.size()) > sp.top_k) p.resize(size_t(sp.top_k));
-    double z = 0;
-    for (auto& x : p) z += x.first;
-    if (sp.top_p < 1.f) {
-        double cum = 0;
-        size_t keep = 0;
-        while (keep < p.size()) {
-            cum += p[keep].first / z;
-            ++keep;
-            if (cum >= double(sp.top_p)) break;
-        }
-        p.resize(keep);
-        z = 0;
-        for (auto& x : p) z += x.first;
-    }
-    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(r.rng) * z;
-    double acc = 0;
-    for (auto& x : p) {
-        acc += x.first;
-        if (u < acc) return x.second;
-    }
-    return p.empty() ? greedy : p.back().second;
+int32_t Scheduler::pick_from(Req& r, std::vector<std::pair<int32_t, float>>& c, int32_t greedy) { return draw_token(r.g.sample, r.rng, c, greedy); }
+int32_t Scheduler::couple_from(Req& r, std::vector<std::pair<int32_t, float>>& c, int32_t greedy, int32_t draft, const std::vector<std::pair<int32_t, float>>& rd) {
+    return draw_coupled(r.g.sample, r.rng, c, greedy, draft, rd);
 }
 
 void Scheduler::drain() {
@@ -1189,22 +1159,30 @@ bool Scheduler::step_tp() {
         const bool sampled = r.g.sample.temperature > 0.f && !std::getenv("NEMO_TP_SPEC_ALWAYS");
         std::vector<float> logits;
         // Every token picked here is one that is given out, in order, so the guard can follow along.
-        auto guarded = [&](std::vector<std::pair<int32_t, float>>& c, int32_t greedy) {
+        using Cand = std::vector<std::pair<int32_t, float>>;
+        auto choose = [&](Cand& c, int32_t greedy, int32_t draft, const Cand* rd) {
+            auto draw = [&] { return rd ? couple_from(r, c, greedy, draft, *rd) : pick_from(r, c, greedy); };
             ToolGuard* gd = r.g.guard.get();
-            if (!gd) return pick_from(r, c, greedy);
-            if (gd->active()) {
-                auto all = c;
-                if (gd->filter(c)) {
-                    const auto rng = r.rng;
-                    const int32_t free_choice = pick_from(r, all, greedy);
-                    r.rng = rng;
-                    if (!gd->allows(free_choice)) std::fprintf(stderr, "[guard] kept a tool call well formed\n");
+            int32_t t = r.g.think ? r.g.think->forced() : -1;
+            if (t >= 0) {
+                std::fprintf(stderr, "[think] ended a long stretch of thinking\n");
+            } else {
+                if (gd && gd->active()) {
+                    auto all = c;
+                    if (gd->filter(c)) {
+                        const auto rng = r.rng;
+                        const int32_t free_choice = pick_from(r, all, greedy);
+                        r.rng = rng;
+                        if (!gd->allows(free_choice)) std::fprintf(stderr, "[guard] kept a tool call well formed\n");
+                    }
                 }
+                t = draw();
             }
-            const int32_t t = pick_from(r, c, greedy);
-            gd->push(t);
+            if (gd) gd->push(t);
+            if (r.g.think) r.g.think->push(t);
             return t;
         };
+        auto guarded = [&](Cand& c, int32_t greedy) { return choose(c, greedy, -1, nullptr); };
         int32_t cur = eng_.prefill(cached ? std::vector<int32_t>(r.g.prompt.begin() + cached, r.g.prompt.end()) : r.g.prompt, sampled ? &logits : nullptr);
         eng_.tp_between({});
         if (cur < 0) { finish_tp("cancelled"); return true; }
@@ -1239,13 +1217,14 @@ bool Scheduler::step_tp() {
         if (emit_one(cur)) { eng_.tp_end(0); return true; }
 
         const bool use_spec = use_mtp_ && (!sampled || eng_.can_sample_spec());
-        const auto pick = [&](std::vector<std::pair<int32_t, float>>& c, int32_t greedy) { return guarded(c, greedy); };
+        const TpPick pick{r.g.sample.temperature, r.g.sample.min_p, guarded, [&](Cand& c, int32_t greedy, int32_t draft, const Cand& rd) { return choose(c, greedy, draft, &rd); },
+                          [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(r.rng); }, r.g.tune[0], r.g.tune[1], r.g.tune[2], r.g.tune[3]};
         while (hold(false)) {
             if (eng_.pos() + 16 >= eng_.options().ctx) { finish_tp("length"); return true; }
             const double t_step = now_ms();
             if (use_spec) {
                 const auto sp0 = eng_.spec_stats();
-                const auto toks = sampled ? eng_.spec_round_sampled(cur, r.g.sample.temperature, r.g.sample.min_p, pick) : eng_.spec_round(cur);
+                const auto toks = sampled ? eng_.spec_round_sampled(cur, pick) : eng_.spec_round(cur);
                 const auto sp1 = eng_.spec_stats();
                 {
                     std::lock_guard<std::mutex> lk(mu_);

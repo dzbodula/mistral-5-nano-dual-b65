@@ -1,3 +1,4 @@
+#include <cstdlib>
 // Benchmark + quality harness for the TP2 engine (one load, many prompts).
 //   m5_bench --model DIR [engine flags] [--jobs FILE] [--out DIR] [--score FILE] [--ref-write F | --ref-read F] [--score-m 4]
 // jobs:  "name cap id id id ..." per line (names starting with "warm" are not counted in the pooled rate)
@@ -20,6 +21,7 @@
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 int main(int argc, char** argv) {
+    setenv("SYCL_UR_L0_RESTRICT_USM_RESIDENCY_TO_P2P", "1", 0);  // before the driver loads: weights stay on their own card (see share_with_peer)
     std::string model, jobs, out, score, ref_write, ref_read;
     int score_m = 4, samp_n = 0;
     bool score_wide = false, both = false;

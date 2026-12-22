@@ -2733,6 +2733,13 @@ void Engine::tp_ban(int32_t token) { tp_->set_ban(token); }
 
 bool Engine::can_sample_spec() const { return tp_ && tp_->can_sample_spec(); }
 
+std::vector<int32_t> Engine::spec_round_sampled(int32_t tn, const TpPick& pick) {
+    if (!tp_) throw std::runtime_error("spec_round_sampled: --tp only");
+    auto out = tp_->spec_round_sampled(tn, pick);
+    pos_ = tp_->pos();
+    return out;
+}
+
 std::vector<int32_t> Engine::spec_round_sampled(int32_t tn, float temperature, float pfloor, const std::function<int32_t(std::vector<std::pair<int32_t, float>>&, int32_t)>& pick) {
     if (!tp_) throw std::runtime_error("spec_round_sampled: --tp only");
     auto out = tp_->spec_round_sampled(tn, TpPick{temperature, pfloor, pick});

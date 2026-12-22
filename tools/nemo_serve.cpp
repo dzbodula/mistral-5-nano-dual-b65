@@ -1,3 +1,4 @@
+#include <cstdlib>
 // nemo_serve: OpenAI-compatible multi-session server (one process, C++ only).
 //
 //   /v1/chat/completions  (SSE streaming, tools / tool_calls, reasoning_effort, reasoning_content,
@@ -215,6 +216,13 @@ struct Server {
                 }
         }
         if (b.contains("priority") && b["priority"].is_number_integer()) g.priority = b["priority"].get<int>();
+        {  // M5_THINK: the most tokens one stretch of thinking may take in low-effort answers (0 = no limit); m5_think in a request goes first
+            int lim = effort == "low" && std::getenv("M5_THINK") ? std::atoi(std::getenv("M5_THINK")) : 0;
+            if (b.contains("m5_think") && b["m5_think"].is_number_integer()) lim = b["m5_think"].get<int>();
+            if (lim > 0) g.think = std::make_shared<nemo::ThinkLimit>(*tok, lim);
+        }
+        if (b.contains("m5_tune") && b["m5_tune"].is_array())
+            for (size_t i = 0; i < std::min<size_t>(4, b["m5_tune"].size()); ++i) if (b["m5_tune"][i].is_number()) g.tune[i] = b["m5_tune"][i].get<float>();
         return g;
     }
 
@@ -351,6 +359,7 @@ ojson tool_calls_json(const std::vector<nemo::chat::OutputParser::ToolCall>& cal
 }  // namespace
 
 int main(int argc, char** argv) {
+    setenv("SYCL_UR_L0_RESTRICT_USM_RESIDENCY_TO_P2P", "1", 0);  // before the driver loads: weights stay on their own card (see share_with_peer)
     std::string model, host = "127.0.0.1", name = "NemoChonk-Nano-95B-A7B-Preview";
     int port = 8000, n_gpus = 0, threads = 0;  // 0 = every Level Zero GPU
     bool kv_set = false;
