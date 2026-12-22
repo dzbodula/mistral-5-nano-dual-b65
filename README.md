@@ -1,5 +1,9 @@
 # Mistral 5 Nano at 200+ tokens/s on two Intel Arc Pro B65s
 
+> [!IMPORTANT]
+> ## Vibe coded
+> The changes in this copy were written by AI coding agents, mostly Claude, and steered by a person. The speeds and results were measured on real hardware, and the raw numbers are in [bench/results](bench/results). Treat the code as unreviewed: expect rough edges, and check it yourself before you rely on it.
+
 A 95-billion-parameter model, fast enough to work as a coding agent on two 32 GB workstation cards.
 
 This is a modified copy of [NemoChonkXe2](https://github.com/wiesion/NemoChonkXe2), an inference engine for
