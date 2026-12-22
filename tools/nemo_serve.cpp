@@ -11,6 +11,7 @@
 //
 // nemo_serve --model DIR [--host 127.0.0.1] [--port 8000] [--gpus N (default: all, up to 4)] [--sessions 16]
 //            [--ctx 131072] [--kv-gb (default: 1/8 of all VRAM)] [--vram-gb N] [--mtp D | --no-mtp] [--no-vision] [--served-name NAME]
+//            [--two-cards [--chunk 2048] [--copy-min 3] [--think-limit N]] [--default-effort low|high|max]
 //            [--no-prefix-cache] [--prefix-cache-gb 4] [--max-prefills 8] [--prefill-budget N] [--swap-gb 8] [--static-cache] [--threads N]
 // Prefix cache: finished sessions stay resident (exact state at the end of their history), and a
 // shared tree of KV pages + GDP checkpoints (pinned host memory, --prefix-cache-gb) lets any request
@@ -216,6 +217,7 @@ struct Server {
                 }
         }
         if (b.contains("priority") && b["priority"].is_number_integer()) g.priority = b["priority"].get<int>();
+        else g.priority = b.contains("tools") && b["tools"].is_array() && !b["tools"].empty();  // the work itself before titles and summaries
         {  // M5_THINK: the most tokens one stretch of thinking may take in low-effort answers (0 = no limit); m5_think in a request goes first
             int lim = effort == "low" && std::getenv("M5_THINK") ? std::atoi(std::getenv("M5_THINK")) : 0;
             if (b.contains("m5_think") && b["m5_think"].is_number_integer()) lim = b["m5_think"].get<int>();
@@ -405,10 +407,27 @@ int main(int argc, char** argv) {
             else if (a == "--tp") { opt.tp = true; n_gpus = 2; opt.sessions = 1; opt.vision = false; so.prefix_cache = false; }
             else if (a == "--tp-wire") opt.tp_wire = next();
             else if (a == "--tp-w8-router") opt.tp_w8_router = true;
+            else if (a == "--two-cards") {  // the tuned mode for two 32 GB cards: every layer split across both, one request at a time
+                opt.tp = true;
+                n_gpus = 2;
+                opt.sessions = 1;
+                opt.vision = false;
+                so.prefix_cache = false;
+                opt.tp_wire = "bf16";
+                opt.tp_w8_router = true;
+                opt.mtp = 5;
+                so.mtp_min_coverage = 0;
+                opt.draft_vocab = 65536;
+                opt.lookup = 0;
+            }
             else if (a == "--tp-w4-ffn") opt.tp_w4_ffn = true;
             else if (a == "--tp-w4-dense") opt.tp_w4_dense = true;
             else if (a == "--tp-w4-lm") opt.tp_w4_lm = true;
             else if (a == "--draft-vocab") opt.draft_vocab = std::stoi(next());
+            else if (a == "--chunk") setenv("M5_WIDE", next().c_str(), 1);        // two-card engine: prompt rows per chunk
+            else if (a == "--copy-min") setenv("M5_COPY", next().c_str(), 1);     // two-card engine: shortest repeat worth copying ahead (0 = off)
+            else if (a == "--think-limit") setenv("M5_THINK", next().c_str(), 1);  // low effort: most tokens in one stretch of thinking (0 = no limit)
+            else if (a == "--default-effort") setenv("M5_EFFORT", next().c_str(), 1);  // for requests that name none
             else if (a == "--lookup") opt.lookup = std::stoi(next());
             else if (a == "--tree") opt.tp_tree = std::stoi(next());
             else throw std::runtime_error("unknown option " + a);

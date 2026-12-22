@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
     std::string model, jobs, out, score, ref_write, ref_read;
     int score_m = 4, samp_n = 0;
     bool score_wide = false, both = false;
-    std::string wide_check, reuse_check, turns_check;
+    std::string wide_check, reuse_check, turns_check, pause_check;
     float samp_t = 1.f;
     nemo::EngineOptions opt;
     opt.tp = true;
@@ -43,6 +43,7 @@ int main(int argc, char** argv) {
         else if (a == "--wide-check") wide_check = next();
         else if (a == "--reuse-check") reuse_check = next();
         else if (a == "--turns-check") turns_check = next();
+        else if (a == "--pause-check") pause_check = next();
         else if (a == "--both") both = true;
         else if (a == "--score-wide") score_wide = true, score_m = 512;
         else if (a == "--ref-write") ref_write = next();
@@ -146,6 +147,38 @@ int main(int argc, char** argv) {
                 if (kl > 0.02) std::printf("turn %zu: prompt %zu kept %d KL %.4f\n", i, recs[i].prompt.size(), recs[i].kept, kl);
             }
             std::printf("TURNS %zu over %zu conversations: %zu prompt tokens, %.0f%% kept, %.2f s against %.2f s fresh; KL mean %.5f worst %.5f, same next token %d\n", recs.size(), C, rows, 100.0 * double(kept_rows) / double(rows), t_turns, t_fresh, sum / double(recs.size()), worst, same);
+            std::fflush(stdout);
+        }
+
+        if (!pause_check.empty()) {  // answers set aside in the middle for another request, then continued: the next token against a fresh reading of the same text
+            std::ifstream f(pause_check);
+            std::string line; std::vector<std::vector<int32_t>> doc;
+            while (std::getline(f, line)) { std::istringstream is(line); std::string name; is >> name; std::vector<int32_t> ids; for (int32_t t; is >> t;) ids.push_back(t); if (ids.size() > 200) doc.push_back(ids); }
+            auto kl_of = [](const std::vector<float>& A, const std::vector<float>& B) {
+                const float ma = *std::max_element(A.begin(), A.end()), mb = *std::max_element(B.begin(), B.end()); double Za = 0, Zb = 0, kl = 0;
+                for (size_t j = 0; j < A.size(); ++j) Za += std::exp(double(A[j] - ma)), Zb += std::exp(double(B[j] - mb));
+                for (size_t j = 0; j < A.size(); ++j) { const double la = A[j] - ma - std::log(Za), lb = B[j] - mb - std::log(Zb); if (la > -27.0) kl += std::exp(la) * (la - lb); }
+                return kl;
+            };
+            auto top = [](const std::vector<float>& v) { return std::max_element(v.begin(), v.end()) - v.begin(); };
+            struct Rec { std::vector<int32_t> text; std::vector<float> L; int fed; }; std::vector<Rec> recs; std::mt19937 rng(11);
+            for (size_t d = 0; d < doc.size(); ++d) {
+                std::vector<int32_t> h(doc[d].begin(), doc[d].begin() + long(std::min<size_t>(doc[d].size(), 1200)));
+                const std::vector<int32_t> other(doc[(d + 1) % doc.size()].begin(), doc[(d + 1) % doc.size()].begin() + 180);
+                eng.reset(); int32_t cur = eng.prefill(h, nullptr); h.push_back(cur);
+                for (int p = 0; p < 6; ++p) {
+                    for (const size_t want = h.size() + 5 + rng() % 90; h.size() < want;) { const auto o = eng.spec_round(cur); h.insert(h.end(), o.begin(), o.end()); cur = o.back(); }
+                    eng.end(0);
+                    const int k0 = eng.begin(other, 0); int32_t t = eng.prefill(std::vector<int32_t>(other.begin() + k0, other.end()), nullptr);  // the request that goes first
+                    for (int i = 0; i < 5; ++i) t = eng.spec_round(t).back();
+                    eng.end(0);
+                    Rec r; r.text = h; const int kept = eng.begin(h, 0); r.fed = int(h.size()) - kept;
+                    cur = eng.prefill(std::vector<int32_t>(h.begin() + kept, h.end()), &r.L); h.push_back(cur); recs.push_back(std::move(r));
+                }
+            }
+            double sum = 0, worst = 0, sum1 = 0; int same = 0, one = 0;
+            for (auto& r : recs) { std::vector<float> A; eng.reset(); eng.prefill(r.text, &A); const double kl = kl_of(A, r.L); sum += kl; worst = std::max(worst, kl); same += top(A) == top(r.L); if (r.fed == 1) ++one, sum1 += kl; }
+            std::printf("PAUSES %zu in %zu answers (%d continued with one token): KL mean %.5f worst %.5f, one-token ones %.5f, same next token %d\n", recs.size(), doc.size(), one, sum / double(recs.size()), worst, one ? sum1 / one : 0.0, same);
             std::fflush(stdout);
         }
 

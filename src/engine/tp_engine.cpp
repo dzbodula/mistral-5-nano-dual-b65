@@ -397,8 +397,9 @@ struct TpEngine::Impl {
     int32_t* mtp_candn_host = nullptr;  // [2]
     std::vector<std::pair<int32_t, float>> draft_q;  // the last draft step: tokens and the drafter's probabilities, the best first
     size_t mail_cap = 0;            // words in each mailbox
-    int wide_rows() const { const int P = std::getenv("M5_WIDE") ? std::atoi(std::getenv("M5_WIDE")) : 1024; return std::clamp(P, 0, opt.ctx); }
-    int copy_min = 0;               // sampled answers: draft by copying what followed the last time these many tokens appeared (0 = off)
+    // Rows per prompt chunk. 2,048 is the most the kernels can group (a work-group of large-register threads holds 64) and the fastest measured.
+    int wide_rows() const { const int P = std::getenv("M5_WIDE") ? std::atoi(std::getenv("M5_WIDE")) : 2048; return std::clamp(P, 0, std::min(opt.ctx, 2048)); }
+    int copy_min = 3;               // sampled answers: draft by copying what followed the last time these many tokens appeared (0 = off)
     static constexpr int kCopyMax = 11;
     bool find_copy(int min_len, size_t& at, int& len) const;
     double t_record = 0;            // recording graphs, ms

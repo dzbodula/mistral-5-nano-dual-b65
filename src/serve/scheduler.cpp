@@ -1137,7 +1137,7 @@ bool Scheduler::step_tp() {
         res.finish = why;
         res.prompt_tokens = int(r.g.prompt.size());
         res.completion_tokens = r.generated;
-        res.cached_tokens = cached;
+        res.cached_tokens = r.cached_first >= 0 ? r.cached_first : cached;
         res.ttft_ms = r.t_first > 0 ? (r.t_first - r.t_submit) : (t - r.t_submit);
         res.decode_ms = (r.t_first > 0 && r.t_last > r.t_first) ? (r.t_last - r.t_first) : 0.0;
         if (voice_) {
@@ -1153,7 +1153,11 @@ bool Scheduler::step_tp() {
         return true;
     }
     try {
-        cached = std::getenv("M5_NO_REUSE") ? (eng_.reset(), 0) : eng_.tp_begin(r.g.prompt, r.g.prefix_hint);
+        const bool again = !r.said.empty();  // was set aside: goes on after what it has already given out
+        std::vector<int32_t> text = r.g.prompt;
+        text.insert(text.end(), r.said.begin(), r.said.end());
+        cached = std::getenv("M5_NO_REUSE") ? (eng_.reset(), 0) : eng_.tp_begin(text, r.g.prefix_hint);
+        if (r.cached_first < 0) r.cached_first = cached;
         eng_.tp_between([&] { return hold(true); });
         eng_.tp_ban(r.g.ban_token);
         const bool sampled = r.g.sample.temperature > 0.f && !std::getenv("NEMO_TP_SPEC_ALWAYS");
@@ -1183,7 +1187,7 @@ bool Scheduler::step_tp() {
             return t;
         };
         auto guarded = [&](Cand& c, int32_t greedy) { return choose(c, greedy, -1, nullptr); };
-        int32_t cur = eng_.prefill(cached ? std::vector<int32_t>(r.g.prompt.begin() + cached, r.g.prompt.end()) : r.g.prompt, sampled ? &logits : nullptr);
+        int32_t cur = eng_.prefill(std::vector<int32_t>(text.begin() + cached, text.end()), sampled ? &logits : nullptr);
         eng_.tp_between({});
         if (cur < 0) { finish_tp("cancelled"); return true; }
         if (sampled && !logits.empty()) {
@@ -1197,9 +1201,8 @@ bool Scheduler::step_tp() {
         }
         {
             std::lock_guard<std::mutex> lk(mu_);
-            ++st_.requests;
-            st_.prompt_tokens += int64_t(r.g.prompt.size());
-            st_.prefill_tokens += int64_t(r.g.prompt.size()) - cached;
+            if (!again) ++st_.requests, st_.prompt_tokens += int64_t(r.g.prompt.size());
+            st_.prefill_tokens += int64_t(text.size()) - cached;
         }
         auto emit_one = [&](int32_t tok) -> bool {
             const bool stop = std::find(r.g.stop_tokens.begin(), r.g.stop_tokens.end(), tok) != r.g.stop_tokens.end();
@@ -1208,6 +1211,7 @@ bool Scheduler::step_tp() {
                 if (r.t_first == 0) r.t_first = t;
                 r.t_last = t;
                 ++r.generated;
+                r.said.push_back(tok);
                 if (r.g.on_token) r.g.on_token(tok);
             }
             if (stop) { finish_tp("stop"); return true; }
@@ -1221,6 +1225,15 @@ bool Scheduler::step_tp() {
                           [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(r.rng); }, r.g.tune[0], r.g.tune[1], r.g.tune[2], r.g.tune[3]};
         while (hold(false)) {
             if (eng_.pos() + 16 >= eng_.options().ctx) { finish_tp("length"); return true; }
+            // A request of higher priority is waiting (a step of the work itself, while this is a session title, say): let it go first. This one keeps
+            // its place, its random numbers and its text, and is not set aside more than 20 times or once it is 20 s old.
+            if (sampled && !waiting_.empty() && waiting_.front()->g.priority > r.g.priority && r.yields < 20 && now_ms() - r.t_submit < 20e3) {
+                ++r.yields;
+                r.inflight = 0;
+                eng_.tp_end(0);
+                waiting_.insert(std::find_if(waiting_.begin(), waiting_.end(), [&](Req* w) { return w->g.priority <= r.g.priority; }), &r);
+                return true;
+            }
             const double t_step = now_ms();
             if (use_spec) {
                 const auto sp0 = eng_.spec_stats();

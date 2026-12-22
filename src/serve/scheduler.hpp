@@ -134,6 +134,9 @@ private:
         bool swapped = false;                   // preempted to pinned host memory (resumes exactly)
         St resume_st = St::Decode;
         Engine::SwapImage* swap = nullptr;
+        // two-card engine: set aside for a request of higher priority
+        std::vector<int32_t> said;              // tokens given out before that
+        int yields = 0, cached_first = -1;
     };
     struct PendingCkpt {  // GDP state copy in flight; the pages are held until it is inserted
         float* buf = nullptr;

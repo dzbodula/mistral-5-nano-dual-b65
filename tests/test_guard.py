@@ -1,6 +1,7 @@
+# test_guard.py BINARY FOLDER (recordings kept by bench/agent/run.py --keep)
 # every recorded tool call, and broken variants of them, through the guard and through Python's strict JSON reader: they must agree
 import glob, json, os, random, subprocess, sys
-D = os.path.expanduser("~/projects/m5-claude/dan/logs/"); R = random.Random(3); cases = []; calls = {}
+D = sys.argv[2].rstrip("/") + "/"; R = random.Random(3); cases = []; calls = {}
 for f in sorted(glob.glob(D + "*.jsonl")):
     if f.endswith("scores.jsonl"): continue
     for l in open(f):
