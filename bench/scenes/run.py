@@ -59,7 +59,7 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--round", type=int, default=1)
     ap.add_argument("--scenes", nargs="*")
-    ap.add_argument("--max-tokens", type=int, default=60000, help="a stop for endless answers")
+    ap.add_argument("--max-tokens", type=int, default=120000, help="a stop for endless answers")
     ap.add_argument("--out", required=True)
     ap.add_argument("--keep", help="folder for the whole answers, thinking included")
     o = ap.parse_args()
