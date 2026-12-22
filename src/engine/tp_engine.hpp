@@ -40,6 +40,7 @@ public:
     std::vector<int32_t> spec_round(int32_t tn);
     std::vector<int32_t> spec_round_sampled(int32_t tn, const TpPick& pick);  // same, drawing from the target distribution
     bool can_sample_spec() const;
+    void set_ban(int32_t token);  // the output head never chooses this token (-1: none), until the next call
     const std::vector<int32_t>& last_round() const;  // the tokens the last round verified: tn, drafts
     // Teacher-forced scoring: runs toks (M <= 12) through the multi-row path, returns [M][vocab] logits.
     void forward_rows(const std::vector<int32_t>& toks, std::vector<float>& all);

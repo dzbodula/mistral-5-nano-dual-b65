@@ -1147,6 +1147,7 @@ bool Scheduler::step_tp() {
     Req* rp = waiting_.front();
     waiting_.erase(waiting_.begin());
     Req& r = *rp;
+    r.inflight = 1;  // being worked on: pull_new() must not finish (and free) it on a cancel, this function does
     auto is_cancelled = [&]() {
         pull_new();
         return r.cancelled;
@@ -1184,6 +1185,7 @@ bool Scheduler::step_tp() {
     try {
         cached = std::getenv("M5_NO_REUSE") ? (eng_.reset(), 0) : eng_.tp_begin(r.g.prompt, r.g.prefix_hint);
         eng_.tp_between([&] { return hold(true); });
+        eng_.tp_ban(r.g.ban_token);
         const bool sampled = r.g.sample.temperature > 0.f && !std::getenv("NEMO_TP_SPEC_ALWAYS");
         std::vector<float> logits;
         int32_t cur = eng_.prefill(cached ? std::vector<int32_t>(r.g.prompt.begin() + cached, r.g.prompt.end()) : r.g.prompt, sampled ? &logits : nullptr);

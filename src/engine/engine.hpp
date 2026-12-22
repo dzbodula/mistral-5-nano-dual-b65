@@ -120,6 +120,7 @@ public:
     int tp_begin(const std::vector<int32_t>& prompt, int hint);
     void tp_end(int drop);
     void tp_between(std::function<bool()> f);
+    void tp_ban(int32_t token);  // a token no step may choose; -1: none
     bool mtp_enabled() const { return tp_ ? (opt_.mtp > 0) : (mtp_ != nullptr); }
     struct SpecProposal {
         std::vector<int32_t> drafts;  // D tokens

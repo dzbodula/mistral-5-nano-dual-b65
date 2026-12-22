@@ -139,7 +139,8 @@ struct Server {
     nemo::GenRequest chat_request(const ojson& b) const {
         if (!b.contains("messages")) throw BadRequest("missing messages");
         ojson tools = b.contains("tools") ? b["tools"] : ojson();
-        if (b.contains("tool_choice") && b["tool_choice"].is_string() && b["tool_choice"].get<std::string>() == "none") tools = ojson();
+        // tool_choice none: the tools stay in the prompt (so the conversation so far is not read again) but no call can start
+        const bool no_calls = !tools.is_array() || tools.empty() || (b.contains("tool_choice") && b["tool_choice"].is_string() && b["tool_choice"].get<std::string>() == "none");
         const std::string effort = b.contains("reasoning_effort") && b["reasoning_effort"].is_string() ? b["reasoning_effort"].get<std::string>() : "high";
         ojson schema;
         if (b.contains("response_format") && b["response_format"].is_object()) {
@@ -184,6 +185,7 @@ struct Server {
         fill_sampling(b, g);
         g.max_tokens = max_tokens_of(b, int(g.prompt.size()), ctx);
         g.stop_tokens = {tok->eos()};
+        if (no_calls) g.ban_token = tok->special_id("[TOOL_CALLS]");
         {  // end of the system prompt + tools: subagents sharing them fork from a checkpoint there
             const int32_t ms = tok->special_id("[MODEL_SETTINGS]"), inst = tok->special_id("[INST]");
             for (size_t i = 0; i < g.prompt.size(); ++i)

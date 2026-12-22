@@ -61,6 +61,7 @@ struct GenRequest {
     int images_end = 0;                      // prompt index after the last image token
     int max_tokens = 256;
     std::vector<int32_t> stop_tokens;  // generation ends on any of these (not passed to on_token)
+    int32_t ban_token = -1;            // never generated (tool calls while tools are off)
     int priority = 0;                  // higher is scheduled first and preempted last
     int prefix_hint = 0;               // end of a prefix other requests likely share (system prompt + tools): checkpoint there
     std::function<void(int32_t)> on_token;          // scheduler thread

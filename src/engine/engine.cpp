@@ -2729,6 +2729,7 @@ void Engine::tp_end(int drop) {
     pos_ = tp_->pos();
 }
 void Engine::tp_between(std::function<bool()> f) { tp_->set_between(std::move(f)); }
+void Engine::tp_ban(int32_t token) { tp_->set_ban(token); }
 
 bool Engine::can_sample_spec() const { return tp_ && tp_->can_sample_spec(); }
 

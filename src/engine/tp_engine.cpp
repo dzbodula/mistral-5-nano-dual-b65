@@ -381,6 +381,7 @@ struct TpEngine::Impl {
     double spec_cost[8] = {};
     std::vector<int32_t> last_round;
     const TpPick* pick = nullptr;  // set during a sampled round
+    int32_t ban = -1;              // token the output head may not choose
     float* mtp_sum_host = nullptr;  // [2] sum of exp(logit - max) per card
     float draft_p = 0.f;            // softmax probability of the last draft
     // Depth from the drafter's confidence: go on while the product of the probabilities so far is >= keep, verify only the drafts whose product is >= send.
@@ -1253,16 +1254,25 @@ void TpEngine::Impl::submit_mt(int g, int M, int ngrid, bool save_snap, bool use
         P("misc", k::copy_f32(q, d.x, d.pHm, size_t(M) * D));
     }
     const int vh = cfg.vocab / 2;
+    // The banned token leaves the race before the choice, so the choice among the others is what it would be without it.
+    const auto drop_banned = [&] {
+        if (ban < g * vh || ban >= (g + 1) * vh) return;
+        float* y = d.logits + (ban - g * vh);
+        P("lm head", q.parallel_for(sycl::range<1>(size_t(M)), [=](sycl::id<1> m) { y[m[0] * size_t(vh)] = -1e30f; }));
+    };
     if (!full_head) {
         if (!fz) P("act q8", k::quantize_act_q8(q, d.x, D, M, D, d.aq));
         P("lm head", lm_screen[g].head4(q, d.aq, d.logits, vh));
+        drop_banned();
         P("lm head", k::argmax_rescore(q, d.logits, vh, vh, lm[g].qs, lm[g].d, d.aq, screen_delta, g * vh, key_host + g * 32, pick ? cand_n[g] : nullptr,
                                        pick ? d.samp_delta : nullptr, pick ? cand_host[g] : nullptr));
     } else if (M == 1) {
         P("lm head", lm[g].gemv(q, d.x, d.logits));
+        drop_banned();
         P("lm head", k::argmax_key(q, d.logits, vh, g * vh, d.argmax_part, key_host + g * 32));
     } else {
         MM("lm head", lm[g], d.x, d.logits, vh);
+        drop_banned();
         P("lm head", k::argmax_key_rows(q, d.logits, vh, vh, g * vh, M, d.argmax_part, key_host + g * 32));
     }
 }
@@ -1451,7 +1461,7 @@ void TpEngine::Impl::run_trunk(int M, int base_pos, bool save_snap, bool use_tre
     std::vector<std::pair<const char*, sycl::event>> evs;
     sycl::event done[2];
     if (use_graph) {
-        const auto gkey = std::make_tuple(M, ngrid, (int(pick != nullptr) << 3) | (int(full_head) << 2) | (int(save_snap) << 1) | int(use_tree));
+        const auto gkey = std::make_tuple(M, ngrid, ((ban + 1) << 4) | (int(pick != nullptr) << 3) | (int(full_head) << 2) | (int(save_snap) << 1) | int(use_tree));
         auto it = graphs.find(gkey);
         if (it == graphs.end()) {
             std::vector<ExecGraph> arr;
@@ -2309,6 +2319,8 @@ std::vector<int32_t> TpEngine::spec_round_sampled(int32_t tn, const TpPick& pick
 }
 
 const std::vector<int32_t>& TpEngine::last_round() const { return p_->last_round; }
+
+void TpEngine::set_ban(int32_t token) { p_->ban = token; }
 
 bool TpEngine::can_sample_spec() const { return p_->has_mtp && p_->lm_screen[0].s4 && p_->opt.tp_tree < 5; }
 
