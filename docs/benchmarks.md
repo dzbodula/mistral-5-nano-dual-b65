@@ -160,7 +160,7 @@ Other checks:
 
 | Check | Result |
 |---|---|
-| Sampler against exact probabilities (`test_sampling`) | 349 cases; worst 5.2 sigma, 5 beyond 3 |
+| Sampler against exact probabilities (`test_sampling`) | 866 cases of 40,000 draws: 5 with p < 0.01, where chance gives 8.7; the test notices an error of 1% |
 | Two-pass output head against the full 8-bit head | 0 of 18,176 tokens differ |
 | Conversation reuse against reading everything again | 26 turns: same next word 26 times, KL 0.0007 |
 | Pausing an answer and continuing it | 36 pauses: same next word 36 times |

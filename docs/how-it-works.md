@@ -56,7 +56,7 @@ The model ships with a small drafting layer (MTP). It guesses the next words one
   drafter agrees with the next one, the engine proposes the words that followed last time, up to 11 of them. On 40 recorded agent steps: 242.9 tokens/s against
   227.9.
 - **Still exact sampling.** Every token is drawn from the full model's own distribution and a draft survives only if it *is* that token. Drafting changes the
-  speed, never the odds of a word.
+  speed, never the odds of a word. (Words less than a ten-thousandth as likely as the best one are never drawn; the model card's `min_p` already cuts far above that.)
 
 ## 4. Reading long prompts
 
