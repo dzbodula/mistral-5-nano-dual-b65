@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0b0e12;}
+canvas{display:block;}
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0e12);
+scene.fog = new THREE.Fog(0x0b0e12, 13, 24);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(6.4, 2.1, 0);
+
+const hemi = new THREE.HemisphereLight(0xdfe8ff, 0x1a1e24, 0.7);
+scene.add(hemi);
+
+const key = new THREE.DirectionalLight(0xffffff, 3.0);
+key.position.set(5, 7, 4);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.camera.left = -5;
+key.shadow.camera.right = 5;
+key.shadow.camera.top = 5;
+key.shadow.camera.bottom = -5;
+key.shadow.camera.near = 1;
+key.shadow.camera.far = 20;
+key.shadow.bias = -0.0005;
+scene.add(key);
+
+const rim = new THREE.DirectionalLight(0x88aaff, 1.2);
+rim.position.set(-6, 3, -5);
+scene.add(rim);
+
+const matSteel = new THREE.MeshStandardMaterial({ color: 0xb9bfc7, metalness: 0.9, roughness: 0.28 });
+const matDarkSteel = new THREE.MeshStandardMaterial({ color: 0x5f6871, metalness: 0.9, roughness: 0.35 });
+const matRod = new THREE.MeshStandardMaterial({ color: 0x808a94, metalness: 0.9, roughness: 0.32 });
+const matAlu = new THREE.MeshStandardMaterial({ color: 0xd8dde2, metalness: 0.85, roughness: 0.25 });
+const matAluDark = new THREE.MeshStandardMaterial({ color: 0xaeb6bf, metalness: 0.85, roughness: 0.3 });
+const matBlock = new THREE.MeshStandardMaterial({ color: 0x2f363e, metalness: 0.65, roughness: 0.55 });
+const matPan = new THREE.MeshStandardMaterial({ color: 0x1f252c, metalness: 0.6, roughness: 0.6 });
+const matLiner = new THREE.MeshStandardMaterial({ color: 0x9aa6b0, metalness: 0.85, roughness: 0.3, transparent: true, opacity: 0.38, side: THREE.DoubleSide, depthWrite: false });
+const matHeadShell = new THREE.MeshStandardMaterial({ color: 0xaab6c0, metalness: 0.8, roughness: 0.3, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false });
+const matGlass = new THREE.MeshStandardMaterial({ color: 0x7f8b96, metalness: 0.2, roughness: 0.15, transparent: true, opacity: 0.13, side: THREE.DoubleSide, depthWrite: false });
+const matTopPlate = new THREE.MeshStandardMaterial({ color: 0x39414a, metalness: 0.6, roughness: 0.35, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false });
+
+function makeBox(w, h, d, mat) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+function makeCylY(radiusTop, radiusBottom, height, mat, segments = 28, openEnded = false) {
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radiusTop, radiusBottom, height, segments, 1, openEnded), mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+function makeCylX(radius, length, mat, segments = 28) {
+  const geo = new THREE.CylinderGeometry(radius, radius, length, segments);
+  geo.rotateZ(Math.PI / 2);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+function makeTorusY(radius, tube, mat) {
+  const geo = new THREE.TorusGeometry(radius, tube, 12, 36);
+  geo.rotateX(Math.PI / 2);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = true;
+  return mesh;
+}
+
+class HelixCurve extends THREE.Curve {
+  constructor(height = 0.26, radius = 0.075, turns = 4.5) {
+    super();
+    this.height = height;
+    this.radius = radius;
+    this.turns = turns;
+  }
+  getPoint(t, optionalTarget = new THREE.Vector3()) {
+    const angle = t * this.turns * Math.PI * 2;
+    return optionalTarget.set(Math.cos(angle) * this.radius, t * this.height, Math.sin(angle) * this.radius);
+  }
+}
+
+const engine = new THREE.Group();
+scene.add(engine);
+
+const CRANK_R = 0.35;
+const ROD_L = 0.95;
+const VALVE_BASE_Y = 1.60;
+const SPRING_BASE_Y = 1.67;
+const SPRING_H = 0.26;
+const MAX_LIFT = 0.13;
+const xs = [-1.725, -0.575, 0.575, 1.725];
+const phis = [0, Math.PI / 2, Math.PI * 3 / 2, Math.PI];
+const banks = [
+  { alpha: Math.PI / 4, firing: [45, 315, 135, 225] },
+  { alpha: -Math.PI / 4, firing: [675, 585, 405, 495] }
+];
+
+const webShape = new THREE.Shape();
+const webPoints = [[-0.48, 0], [-0.44, 0.19], [-0.18, 0.28], [0.18, 0.26], [0.43, 0.15], [0.48, 0], [0.43, -0.15], [0.18, -0.26], [-0.18, -0.28], [-0.44, -0.19]];
+webShape.moveTo(webPoints[0][0], webPoints[0][1]);
+for (let i = 1; i < webPoints.length; i++) webShape.lineTo(webPoints[i][0], webPoints[i][1]);
+webShape.closePath();
+const webGeometry = new THREE.ExtrudeGeometry(webShape, { depth: 0.09, bevelEnabled: true, bevelThickness: 0.012, bevelSize: 0.012, bevelSegments: 1, steps: 1 });
+webGeometry.translate(0, 0, -0.045);
+
+const crankGroup = new THREE.Group();
+engine.add(crankGroup);
+
+const mainShaft = makeCylX(0.11, 4.4, matSteel);
+crankGroup.add(mainShaft);
+const snout = makeCylX(0.09, 0.45, matSteel);
+snout.position.x = -2.2;
+crankGroup.add(snout);
+const pulley = makeCylX(0.31, 0.16, matDarkSteel, 32);
+pulley.position.x = -2.45;
+crankGroup.add(pulley);
+const pulleyHub = makeCylX(0.1, 0.26, matSteel);
+pulleyHub.position.x = -2.45;
+crankGroup.add(pulleyHub);
+const flywheel = makeCylX(0.58, 0.14, matDarkSteel, 40);
+flywheel.position.x = 2.3;
+crankGroup.add(flywheel);
+const flywheelHub = makeCylX(0.14, 0.24, matSteel);
+flywheelHub.position.x = 2.3;
+crankGroup.add(flywheelHub);
+
+for (let j = 0; j < 4; j++) {
+  const phi = phis[j];
+  const x = xs[j];
+  for (const side of [-0.14, 0.14]) {
+    const web = new THREE.Mesh(webGeometry, matSteel);
+    web.castShadow = true;
+    web.position.x = x + side;
+    const radial = new THREE.Vector3(0, Math.cos(phi), Math.sin(phi));
+    const tangential = new THREE.Vector3(0, -Math.sin(phi), Math.cos(phi));
+    const axial = new THREE.Vector3(1, 0, 0);
+    const basis = new THREE.Matrix4().makeBasis(radial, tangential, axial);
+    web.quaternion.setFromRotationMatrix(basis);
+    crankGroup.add(web);
+  }
+  const pin = makeCylX(0.085, 0.28, matSteel);
+  pin.position.set(x, CRANK_R * Math.cos(phi), CRANK_R * Math.sin(phi));
+  crankGroup.add(pin);
+}
+
+for (const bank of banks) {
+  const frame = new THREE.Group();
+  frame.rotation.x = bank.alpha;
+  engine.add(frame);
+  for (const zs of [-0.37, 0.37]) {
+    const railLow = makeBox(3.9, 0.09, 0.09, matBlock);
+    railLow.position.set(0, 0.38, zs);
+    frame.add(railLow);
+    const railHigh = makeBox(3.9, 0.09, 0.09, matBlock);
+    railHigh.position.set(0, 1.15, zs);
+    frame.add(railHigh);
+    const railTop = makeBox(3.9, 0.08, 0.08, matBlock);
+    railTop.position.set(0, 1.99, zs);
+    frame.add(railTop);
+    for (const x of xs) {
+      const post = makeBox(0.09, 1.05, 0.09, matBlock);
+      post.position.set(x, 0.76, zs);
+      frame.add(post);
+    }
+  }
+  const plate = makeBox(3.9, 0.08, 0.7, matTopPlate);
+  plate.position.set(0, 1.99, 0);
+  plate.castShadow = false;
+  plate.receiveShadow = false;
+  frame.add(plate);
+  const plateEdges = new THREE.LineSegments(new THREE.EdgesGeometry(plate.geometry), new THREE.LineBasicMaterial({ color: 0x93a1ad, transparent: true, opacity: 0.45 }));
+  plateEdges.position.copy(plate.position);
+  frame.add(plateEdges);
+}
+
+const springGeometry = new THREE.TubeGeometry(new HelixCurve(SPRING_H, 0.075, 4.5), 90, 0.013, 8, false);
+
+function makeValve(offsetX) {
+  const group = new THREE.Group();
+  group.position.set(offsetX, VALVE_BASE_Y, 0);
+  const head = makeCylY(0.11, 0.11, 0.04, matSteel, 24);
+  group.add(head);
+  const stem = makeCylY(0.03, 0.03, 0.34, matSteel, 16);
+  stem.position.y = 0.19;
+  group.add(stem);
+  const retainer = makeCylY(0.07, 0.07, 0.04, matDarkSteel, 20);
+  retainer.position.y = 0.33;
+  group.add(retainer);
+  const spring = new THREE.Mesh(springGeometry, matDarkSteel);
+  spring.position.set(offsetX, SPRING_BASE_Y, 0);
+  spring.castShadow = true;
+  return { group, spring };
+}
+
+function makeGlassPanel(w, h, d, x, y, z) {
+  const group = new THREE.Group();
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), matGlass);
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  group.add(mesh);
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(mesh.geometry), new THREE.LineBasicMaterial({ color: 0x93a1ad, transparent: true, opacity: 0.55 }));
+  group.add(edges);
+  group.position.set(x, y, z);
+  engine.add(group);
+  return group;
+}
+
+const cylinders = [];
+
+for (let bi = 0; bi < banks.length; bi++) {
+  const bank = banks[bi];
+  for (let j = 0; j < 4; j++) {
+    const x = xs[j];
+    const phi = phis[j];
+    const firing = bank.firing[j];
+
+    const cylGroup = new THREE.Group();
+    cylGroup.position.set(x, 0, 0);
+    cylGroup.rotation.x = bank.alpha;
+    engine.add(cylGroup);
+
+    const liner = makeCylY(0.32, 0.32, 1.25, matLiner, 28, true);
+    liner.position.y = 0.95;
+    liner.castShadow = false;
+    liner.receiveShadow = false;
+    cylGroup.add(liner);
+
+    const linerRingBottom = makeTorusY(0.32, 0.022, matBlock);
+    linerRingBottom.position.y = 0.325;
+    cylGroup.add(linerRingBottom);
+    const linerRingTop = makeTorusY(0.32, 0.022, matBlock);
+    linerRingTop.position.y = 1.575;
+    cylGroup.add(linerRingTop);
+
+    const headShell = makeCylY(0.38, 0.38, 0.42, matHeadShell, 28, true);
+    headShell.position.y = 1.68;
+    headShell.castShadow = false;
+    headShell.receiveShadow = false;
+    cylGroup.add(headShell);
+
+    const headCap = makeCylY(0.38, 0.38, 0.07, matBlock, 28);
+    headCap.position.y = 1.925;
+    cylGroup.add(headCap);
+
+    const headRing = makeTorusY(0.34, 0.045, matBlock);
+    headRing.position.y = 1.48;
+    cylGroup.add(headRing);
+
+    const glowMat = new THREE.MeshBasicMaterial({ color: 0xffa02e, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+    const glowMesh = new THREE.Mesh(new THREE.SphereGeometry(0.19, 24, 16), glowMat);
+    glowMesh.position.y = 1.55;
+    glowMesh.scale.set(0.6, 0.35, 0.6);
+    cylGroup.add(glowMesh);
+
+    const coreMat = new THREE.MeshBasicMaterial({ color: 0xfff2b0, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+    const coreMesh = new THREE.Mesh(new THREE.SphereGeometry(0.11, 20, 14), coreMat);
+    coreMesh.position.y = 1.55;
+    cylGroup.add(coreMesh);
+
+    const glowLight = new THREE.PointLight(0xff9933, 0, 1.9, 2);
+    glowLight.position.y = 1.55;
+    cylGroup.add(glowLight);
+
+    const piston = new THREE.Group();
+    const skirt = makeCylY(0.27, 0.27, 0.30, matAlu, 32);
+    piston.add(skirt);
+    const crown = makeCylY(0.285, 0.285, 0.07, matAluDark, 32);
+    crown.position.y = 0.115;
+    piston.add(crown);
+    const pistonPin = makeCylX(0.045, 0.38, matSteel, 16);
+    piston.add(pistonPin);
+    const ring1 = makeTorusY(0.27, 0.016, matDarkSteel);
+    ring1.position.y = 0.09;
+    piston.add(ring1);
+    const ring2 = makeTorusY(0.27, 0.016, matDarkSteel);
+    ring2.position.y = 0.03;
+    piston.add(ring2);
+    piston.position.y = 0.95;
+    cylGroup.add(piston);
+
+    const intake = makeValve(0.15);
+    cylGroup.add(intake.group);
+    cylGroup.add(intake.spring);
+    const exhaust = makeValve(-0.15);
+    cylGroup.add(exhaust.group);
+    cylGroup.add(exhaust.spring);
+
+    const rod = new THREE.Group();
+    const shank = makeBox(0.085, ROD_L - 0.28, 0.15, matRod);
+    rod.add(shank);
+    const bigEnd = makeCylX(0.14, 0.13, matRod, 28);
+    bigEnd.position.y = -ROD_L / 2;
+    rod.add(bigEnd);
+    const bigCap = makeCylX(0.07, 0.16, matDarkSteel, 20);
+    bigCap.position.y = -ROD_L / 2;
+    rod.add(bigCap);
+    const smallEnd = makeCylX(0.09, 0.13, matRod, 24);
+    smallEnd.position.y = ROD_L / 2;
+    rod.add(smallEnd);
+    const smallCap = makeCylX(0.045, 0.16, matDarkSteel, 16);
+    smallCap.position.y = ROD_L / 2;
+    rod.add(smallCap);
+    engine.add(rod);
+
+    cylinders.push({
+      x, phi, alpha: bank.alpha, firing,
+      piston, rod, intake, exhaust,
+      glowMat, glowMesh, coreMat, coreMesh, glowLight
+    });
+  }
+}
+
+const pan = makeBox(4.15, 0.14, 2.05, matPan);
+pan.position.set(0, -0.62, 0);
+engine.add(pan);
+const panLip = makeBox(4.3, 0.06, 2.2, matPan);
+panLip.position.set(0, -0.70, 0);
+engine.add(panLip);
+
+makeGlassPanel(4.15, 1.05, 0.05, 0, -0.025, 1.02);
+makeGlassPanel(4.15, 1.05, 0.05, 0, -0.025, -1.02);
+makeGlassPanel(0.05, 1.05, 2.05, 2.07, -0.025, 0);
+makeGlassPanel(0.05, 1.05, 2.05, -2.07, -0.025, 0);
+
+for (const zs of [-1.02, 1.02]) {
+  const rail = makeBox(4.15, 0.08, 0.08, matBlock);
+  rail.position.set(0, 0.53, zs);
+  engine.add(rail);
+}
+for (const xe of [-2.07, 2.07]) {
+  const rail = makeBox(0.08, 0.08, 2.05, matBlock);
+  rail.position.set(xe, 0.53, 0);
+  engine.add(rail);
+}
+
+const base = makeBox(5.0, 0.16, 3.4, matPan);
+base.position.set(0, -1.12, 0);
+engine.add(base);
+for (const xe of [-1.45, 1.45]) {
+  const cradle = makeBox(0.34, 0.38, 1.7, matBlock);
+  cradle.position.set(xe, -0.92, 0);
+  engine.add(cradle);
+}
+
+const ground = new THREE.Mesh(new THREE.CircleGeometry(10, 48), new THREE.MeshStandardMaterial({ color: 0x10141a, metalness: 0.0, roughness: 0.95 }));
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -1.20;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const groundRing = new THREE.Mesh(new THREE.RingGeometry(3.3, 3.36, 72), new THREE.MeshBasicMaterial({ color: 0x33404d, side: THREE.DoubleSide }));
+groundRing.rotation.x = -Math.PI / 2;
+groundRing.position.y = -1.195;
+scene.add(groundRing);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+function liftAmount(d, start, end) {
+  if (d < start || d >= end) return 0;
+  return Math.sin(Math.PI * (d - start) / (end - start));
+}
+
+const clock = new THREE.Clock();
+let crankAngle = 0;
+let elapsed = 0;
+const REV_PER_SEC = 1.05;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  elapsed += dt;
+  crankAngle += dt * Math.PI * 2 * REV_PER_SEC;
+  const cycleDeg = ((crankAngle * 180 / Math.PI) % 720 + 720) % 720;
+  crankGroup.rotation.x = crankAngle;
+
+  const orbitAngle = elapsed * 0.16;
+  camera.position.set(Math.cos(orbitAngle) * 6.4, 2.1 + Math.sin(elapsed * 0.11) * 0.45, Math.sin(orbitAngle) * 6.4);
+  camera.lookAt(0, 0.35, 0);
+
+  for (const cyl of cylinders) {
+    const a = crankAngle + cyl.phi;
+    const cosDiff = Math.cos(a - cyl.alpha);
+    const disc = Math.sqrt(Math.max(0, ROD_L * ROD_L - CRANK_R * CRANK_R * (1 - cosDiff * cosDiff)));
+    const s = CRANK_R * cosDiff + disc;
+    cyl.piston.position.y = s;
+
+    const Py = CRANK_R * Math.cos(a);
+    const Pz = CRANK_R * Math.sin(a);
+    const Qy = s * Math.cos(cyl.alpha);
+    const Qz = s * Math.sin(cyl.alpha);
+    cyl.rod.position.set(cyl.x, (Py + Qy) / 2, (Pz + Qz) / 2);
+    cyl.rod.rotation.x = Math.atan2(Qz - Pz, Qy - Py);
+
+    const dCycle = (cycleDeg - cyl.firing + 720) % 720;
+    const intakeLift = liftAmount(dCycle, 330, 540) * MAX_LIFT;
+    const exhaustLift = liftAmount(dCycle, 150, 390) * MAX_LIFT;
+
+    cyl.intake.group.position.y = VALVE_BASE_Y + intakeLift;
+    cyl.intake.spring.position.y = SPRING_BASE_Y + intakeLift;
+    cyl.intake.spring.scale.y = Math.max(0.2, (SPRING_H - intakeLift) / SPRING_H);
+
+    cyl.exhaust.group.position.y = VALVE_BASE_Y + exhaustLift;
+    cyl.exhaust.spring.position.y = SPRING_BASE_Y + exhaustLift;
+    cyl.exhaust.spring.scale.y = Math.max(0.2, (SPRING_H - exhaustLift) / SPRING_H);
+
+    let glow = 0;
+    if (dCycle < 90) glow = Math.exp(-dCycle / 20);
+    cyl.glowMat.opacity = glow * 0.95;
+    cyl.coreMat.opacity = glow;
+    const pulse = 0.6 + 0.5 * glow;
+    cyl.glowMesh.scale.set(pulse, pulse * 0.58, pulse);
+    cyl.coreMesh.scale.setScalar(0.6 + 0.6 * glow);
+    cyl.glowLight.intensity = glow * 9;
+  }
+
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>

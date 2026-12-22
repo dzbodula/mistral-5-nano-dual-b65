@@ -25,3 +25,6 @@ two-card mode with Google Antigravity). They are not endorsed by the authors of 
 The mailbox all-reduce between the two cards (src/kernels/tp_ops.hpp, allreduce2_mail and what builds on it) follows the protocol of
 Xenithium (https://github.com/Niluthon/Xenithium), Copyright 2026 Niluthon, Apache License 2.0, by way of its modified copy
 B-Line (https://github.com/nxtlvlyt/b-line), Modifications Copyright 2026 nxtlvltech, Apache License 2.0.
+
+glimmer/b-line-1.4.5-two-b65.patch changes B-Line 1.4.5 (Copyright 2026 nxtlvltech), itself a modified copy of Xenithium (Copyright 2026 Niluthon), both
+Apache License 2.0. The changes are Copyright 2026 dzbodula, Apache License 2.0, and are not endorsed by the authors of either.

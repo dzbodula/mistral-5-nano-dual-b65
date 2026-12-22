@@ -7,6 +7,19 @@
  },
  "runs": [
   {
+   "model": "glimmer",
+   "scene": "v8",
+   "round": 1,
+   "seconds": 165.5,
+   "first_s": 0.22,
+   "tokens": 30149,
+   "finish": "stop",
+   "page_bytes": 14532,
+   "lines": 345,
+   "fps": 60,
+   "moves": true
+  },
+  {
    "model": "mistral",
    "scene": "v8",
    "round": 1,
@@ -29,6 +42,19 @@
    "finish": "stop",
    "page_bytes": 14767,
    "lines": 398,
+   "fps": 60,
+   "moves": true
+  },
+  {
+   "model": "glimmer",
+   "scene": "v8",
+   "round": 2,
+   "seconds": 185.6,
+   "first_s": 0.21,
+   "tokens": 33568,
+   "finish": "stop",
+   "page_bytes": 16919,
+   "lines": 455,
    "fps": 60,
    "moves": true
   },
@@ -59,6 +85,19 @@
    "moves": false
   },
   {
+   "model": "glimmer",
+   "scene": "v8",
+   "round": 3,
+   "seconds": 205.5,
+   "first_s": 0.21,
+   "tokens": 37869,
+   "finish": "stop",
+   "page_bytes": 15738,
+   "lines": 403,
+   "fps": 60,
+   "moves": true
+  },
+  {
    "model": "mistral",
    "scene": "v8",
    "round": 3,
@@ -85,6 +124,19 @@
    "moves": true
   },
   {
+   "model": "glimmer",
+   "scene": "koi",
+   "round": 1,
+   "seconds": 202.4,
+   "first_s": 0.21,
+   "tokens": 35979,
+   "finish": "stop",
+   "page_bytes": 24525,
+   "lines": 683,
+   "fps": 60,
+   "moves": true
+  },
+  {
    "model": "mistral",
    "scene": "koi",
    "round": 1,
@@ -107,6 +159,19 @@
    "finish": "stop",
    "page_bytes": 16085,
    "lines": 450,
+   "fps": 60,
+   "moves": true
+  },
+  {
+   "model": "glimmer",
+   "scene": "koi",
+   "round": 2,
+   "seconds": 183.6,
+   "first_s": 0.21,
+   "tokens": 35284,
+   "finish": "stop",
+   "page_bytes": 27336,
+   "lines": 774,
    "fps": 60,
    "moves": true
   },
@@ -143,6 +208,19 @@
    "moves": true
   },
   {
+   "model": "glimmer",
+   "scene": "koi",
+   "round": 3,
+   "seconds": 166.5,
+   "first_s": 0.21,
+   "tokens": 30112,
+   "finish": "stop",
+   "page_bytes": 23603,
+   "lines": 643,
+   "fps": 60,
+   "moves": true
+  },
+  {
    "model": "mistral",
    "scene": "koi",
    "round": 3,
@@ -165,6 +243,19 @@
    "finish": "stop",
    "page_bytes": 16654,
    "lines": 463,
+   "fps": 60,
+   "moves": true
+  },
+  {
+   "model": "glimmer",
+   "scene": "marble",
+   "round": 1,
+   "seconds": 293.9,
+   "first_s": 0.19,
+   "tokens": 50080,
+   "finish": "stop",
+   "page_bytes": 15059,
+   "lines": 379,
    "fps": 60,
    "moves": true
   },
@@ -195,6 +286,19 @@
    "moves": true
   },
   {
+   "model": "glimmer",
+   "scene": "marble",
+   "round": 2,
+   "seconds": 216.9,
+   "first_s": 0.19,
+   "tokens": 39143,
+   "finish": "stop",
+   "page_bytes": 15550,
+   "lines": 421,
+   "fps": 60,
+   "moves": true
+  },
+  {
    "model": "mistral",
    "scene": "marble",
    "round": 2,
@@ -217,6 +321,19 @@
    "finish": "stop",
    "page_bytes": 11492,
    "lines": 332,
+   "fps": 60,
+   "moves": true
+  },
+  {
+   "model": "glimmer",
+   "scene": "marble",
+   "round": 3,
+   "seconds": 214.5,
+   "first_s": 0.19,
+   "tokens": 36937,
+   "finish": "stop",
+   "page_bytes": 17416,
+   "lines": 531,
    "fps": 60,
    "moves": true
   },
@@ -247,6 +364,19 @@
    "moves": true
   },
   {
+   "model": "glimmer",
+   "scene": "train",
+   "round": 1,
+   "seconds": 210.4,
+   "first_s": 0.18,
+   "tokens": 39592,
+   "finish": "stop",
+   "page_bytes": 25623,
+   "lines": 679,
+   "fps": 60,
+   "moves": true
+  },
+  {
    "model": "mistral",
    "scene": "train",
    "round": 1,
@@ -269,6 +399,19 @@
    "finish": "stop",
    "page_bytes": 17696,
    "lines": 531,
+   "fps": 60,
+   "moves": true
+  },
+  {
+   "model": "glimmer",
+   "scene": "train",
+   "round": 2,
+   "seconds": 227.6,
+   "first_s": 0.19,
+   "tokens": 40878,
+   "finish": "stop",
+   "page_bytes": 27190,
+   "lines": 648,
    "fps": 60,
    "moves": true
   },
@@ -300,6 +443,19 @@
     "TypeError: Cannot read properties of undefined (reading 'r')"
    ],
    "moves": false
+  },
+  {
+   "model": "glimmer",
+   "scene": "train",
+   "round": 3,
+   "seconds": 216.3,
+   "first_s": 0.19,
+   "tokens": 40735,
+   "finish": "stop",
+   "page_bytes": 25659,
+   "lines": 670,
+   "fps": 60,
+   "moves": true
   },
   {
    "model": "mistral",

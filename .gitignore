@@ -9,3 +9,4 @@ __pycache__/
 .idea/
 .cache/
 build*/
+glimmer/keepcomp.so

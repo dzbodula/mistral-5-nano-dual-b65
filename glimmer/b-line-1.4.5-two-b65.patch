@@ -1,0 +1,966 @@
+diff --git a/include/xenithium/kernels/encoder/vit.hpp b/include/xenithium/kernels/encoder/vit.hpp
+index b229c7d..32ba9c9 100644
+--- a/include/xenithium/kernels/encoder/vit.hpp
++++ b/include/xenithium/kernels/encoder/vit.hpp
+@@ -42,6 +42,10 @@ enum class VitAct : int { none = 0, gelu_tanh = 1, gelu_erf = 2 };
+ 
+ sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, int lda, const vit_bf16 *w, const vit_bf16 *bias, VitAct act,
+                        const vit_bf16 *res, vit_bf16 *out, int ldo);
++// fp32 residual stream (added in 2026 by dzbodula, not upstream): the same ops with an fp32 input or output, for towers whose residual loses too much in bf16
++sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const float *x, const float *gamma, const float *beta, float eps, vit_bf16 *y);
++sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const vit_bf16 *x, const float *gamma, const float *beta, float eps, float *y);
++sycl::event vit_linear_f32(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, int lda, const vit_bf16 *w, const vit_bf16 *bias, const float *res, float *out, int ldo);
+ sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o);
+ 
+ // Host CPU oneDNN linear op (zero GPU VRAM): out = act(a . w^T + bias) [+ res], fp32 inputs/weights/outputs.
+diff --git a/include/xenithium/kernels/gemm/onednn_pf.hpp b/include/xenithium/kernels/gemm/onednn_pf.hpp
+index dce3a04..3db84b4 100644
+--- a/include/xenithium/kernels/gemm/onednn_pf.hpp
++++ b/include/xenithium/kernels/gemm/onednn_pf.hpp
+@@ -67,6 +67,9 @@ sycl::event onednn_qat_g256_repack(sycl::queue &q, const uint8_t *w_blocks, cons
+                                    int n, int k, uint8_t *w_ba_s4, sycl::ext::oneapi::bfloat16 *corr_bf16);
+ sycl::event onednn_qat_g256_quant_rowsum(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *a, int m, int k,
+                                          int8_t *aq, float *sa, sycl::ext::oneapi::bfloat16 *rs_bf16);
++// the same product; steps of up to 16 rows run on the ESIMD kernel in qat_rows.cpp (XEN_MUSE_FAST=0: always oneDNN)
++sycl::event qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const sycl::ext::oneapi::bfloat16 *rs, const uint8_t *w, const sycl::half *s256,
++                          const sycl::ext::oneapi::bfloat16 *corr, float *out, int ldc);
+ sycl::event onednn_qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa,
+                                  const sycl::ext::oneapi::bfloat16 *rs_bf16, const uint8_t *w_ba_s4,
+                                  const sycl::half *s256, const sycl::ext::oneapi::bfloat16 *corr_bf16,
+diff --git a/include/xenithium/kernels/residual/muse_pair_norm.hpp b/include/xenithium/kernels/residual/muse_pair_norm.hpp
+index fe9888d..fafd088 100644
+--- a/include/xenithium/kernels/residual/muse_pair_norm.hpp
++++ b/include/xenithium/kernels/residual/muse_pair_norm.hpp
+@@ -9,6 +9,13 @@
+ 
+ namespace xenithium::kernels {
+ 
++// The start of the matrix the next multiplication reads: loaded into the card's L2 cache while the kernel waits for the
++// other card's half (the memory is idle then). bytes = 0: off. Added in 2026 by dzbodula (not upstream).
++struct MusePreload {
++  const uint8_t *w = nullptr;
++  size_t bytes = 0;
++};
++
+ // Fuses up to three Muse sublayer-boundary kernels into one ESIMD launch (ng = n / 256 items per row work-group,
+ // each item owning one exact 256-column QAT group):
+ //   1. When wire != nullptr: TP2 mailbox all-reduce of fp32 partials `part` (bf16 or fp32 wire, parity & 1)
+@@ -38,7 +45,8 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
+     int8_t *qat_aq,
+     float *qat_sa,
+     sycl::ext::oneapi::bfloat16 *qat_rs,
+-    int ng_pad);
++    int ng_pad,
++    MusePreload next = {});
+ 
+ 
+ // ---- TP4 prefill lane exchange (copy-engine transport; see engine_model.cpp lane_exchange) ----
+diff --git a/src/arch/muse/engine_model.cpp b/src/arch/muse/engine_model.cpp
+index b186512..ca07feb 100644
+--- a/src/arch/muse/engine_model.cpp
++++ b/src/arch/muse/engine_model.cpp
+@@ -724,6 +724,12 @@ struct EngineModel::Impl {
+   }
+   bool debug = std::getenv("XEN_MUSE_DEBUG") != nullptr;
+   bool prof = std::getenv("XEN_MUSE_PROF") != nullptr;
++  // XEN_MUSE_PRELOAD (MB, 0 = off): how much of the next matrix a decode step loads into L2 while it waits for the other card
++  size_t preload_bytes = [] { const char *e = std::getenv("XEN_MUSE_PRELOAD"); return static_cast<size_t>(e ? std::max(0.0, std::atof(e)) * 1e6 : 10e6); }();
++  template <class M> kernels::MusePreload preload_of(const M &m, int rows) const {
++    if (!preload_bytes || rows > 32 || !m.corr || !m.w) return {};
++    return {reinterpret_cast<const uint8_t *>(m.w), std::min(preload_bytes, static_cast<size_t>(m.n) * static_cast<size_t>(m.k) / 2)};
++  }
+   struct ProfAcc {
+     double host_wait_ms = 0, embed_ms = 0, rms_ms = 0, prequant_ms = 0, qkvg_ms = 0, qkprep_ms = 0;
+     double attn_loc_ms = 0, attn_glob_ms = 0, gate_o_ms = 0, reduce_ms = 0, mlp_gu_ms = 0, swiglu_ms = 0;
+@@ -896,32 +902,32 @@ struct EngineModel::Impl {
+         if (w.qkvg4.corr) {
+           q.memset(S.xn, 0, static_cast<size_t>(m) * D * sizeof(bf16));
+           qat_prequant(c, S.xn, m, D);
+-          kernels::onednn_qat_g256_gemm(q, m, w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
++          kernels::qat_g256_gemm(q, m, w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
+         } else {
+           if (w.q4.corr) {
+             q.memset(S.xn, 0, static_cast<size_t>(m) * D * sizeof(bf16));
+             qat_prequant(c, S.xn, m, D);
+-            kernels::onednn_qat_g256_gemm(q, m, w.q4.n, w.q4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.q4.w, w.q4.s, w.q4.corr, S.q_f, QDl);
++            kernels::qat_g256_gemm(q, m, w.q4.n, w.q4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.q4.w, w.q4.s, w.q4.corr, S.q_f, QDl);
+           }
+           if (w.k4.corr && w.k4.k == D) {
+-            kernels::onednn_qat_g256_gemm(q, m, w.k4.n, w.k4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.k4.w, w.k4.s, w.k4.corr, S.k_f, KVDl);
++            kernels::qat_g256_gemm(q, m, w.k4.n, w.k4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.k4.w, w.k4.s, w.k4.corr, S.k_f, KVDl);
+           }
+         }
+         if (w.mlp_gu4.corr && w.mlp_gu4.k == D) {
+-          kernels::onednn_qat_g256_gemm(q, m, w.mlp_gu4.n, w.mlp_gu4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr, S.gu_f, 2 * Il);
++          kernels::qat_g256_gemm(q, m, w.mlp_gu4.n, w.mlp_gu4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr, S.gu_f, 2 * Il);
+         }
+         if (S.head4.corr && S.head4.k == D && m <= wide_tree_rows) {
+-          kernels::onednn_qat_g256_gemm(q, m, S.head4.n, S.head4.k, S.qat_aq, S.qat_sa, S.qat_rs, S.head4.w, S.head4.s, S.head4.corr, S.logits_d, S.head4.n);
++          kernels::qat_g256_gemm(q, m, S.head4.n, S.head4.k, S.qat_aq, S.qat_sa, S.qat_rs, S.head4.w, S.head4.s, S.head4.corr, S.logits_d, S.head4.n);
+         }
+         if (w.o4.corr) {
+           q.memset(S.attn_b, 0, static_cast<size_t>(m) * QDl * sizeof(bf16));
+           qat_prequant(c, S.attn_b, m, QDl);
+-          kernels::onednn_qat_g256_gemm(q, m, w.o4.n, w.o4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.o4.w, w.o4.s, w.o4.corr, S.o_f, D);
++          kernels::qat_g256_gemm(q, m, w.o4.n, w.o4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.o4.w, w.o4.s, w.o4.corr, S.o_f, D);
+         }
+         if (w.down4.corr) {
+           q.memset(S.ffn_b, 0, static_cast<size_t>(m) * Il * sizeof(bf16));
+           qat_prequant(c, S.ffn_b, m, Il);
+-          kernels::onednn_qat_g256_gemm(q, m, w.down4.n, w.down4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.down4.w, w.down4.s, w.down4.corr, S.o_f, D);
++          kernels::qat_g256_gemm(q, m, w.down4.n, w.down4.k, S.qat_aq, S.qat_sa, S.qat_rs, w.down4.w, w.down4.s, w.down4.corr, S.o_f, D);
+         }
+         q.wait();
+       };
+@@ -1556,7 +1562,7 @@ struct EngineModel::Impl {
+         lm.custom = [sp, h4](sycl::queue &q, int rows, const bf16 *x, float *logits) {
+           if (!sp->qat_aq || !sp->qat_sa || !sp->qat_rs) fail("dflash qat head: qat scratch not allocated");
+           kernels::onednn_qat_g256_quant_rowsum(q, x, rows, h4.k, sp->qat_aq, sp->qat_sa, sp->qat_rs);
+-          return kernels::onednn_qat_g256_gemm(q, rows, h4.n, h4.k, sp->qat_aq, sp->qat_sa, sp->qat_rs,
++          return kernels::qat_g256_gemm(q, rows, h4.n, h4.k, sp->qat_aq, sp->qat_sa, sp->qat_rs,
+                                               h4.w, h4.s, h4.corr, logits, h4.n);
+         };
+       } else {
+@@ -1780,7 +1786,7 @@ struct EngineModel::Impl {
+   void lane_gemm(int c, const QatMat &q4, int r0, int m, float *out, int ldc) {
+     CardState &S = cs[static_cast<size_t>(c)];
+     const size_t k = static_cast<size_t>(q4.k), ngp = ((k / 256) + 15) & ~static_cast<size_t>(15);
+-    kernels::onednn_qat_g256_gemm(fab.compute(static_cast<size_t>(c)), m, q4.n, q4.k, S.qat_aq + static_cast<size_t>(r0) * k,
++    kernels::qat_g256_gemm(fab.compute(static_cast<size_t>(c)), m, q4.n, q4.k, S.qat_aq + static_cast<size_t>(r0) * k,
+                                   S.qat_sa + static_cast<size_t>(r0) * (k / 256), S.qat_rs + static_cast<size_t>(r0) * ngp, q4.w, q4.s, q4.corr,
+                                   out + static_cast<size_t>(r0) * static_cast<size_t>(ldc), ldc);
+   }
+@@ -1952,7 +1958,7 @@ struct EngineModel::Impl {
+     if (qat_used(rows) && q4 && q4->w) {
+       if (qat_onednn && q4->corr) {
+         CardState &S = cs[static_cast<size_t>(c)];
+-        kernels::onednn_qat_g256_gemm(q, rows, q4->n, q4->k, S.qat_aq, S.qat_sa, S.qat_rs, q4->w, q4->s, q4->corr, cout, ldc);
++        kernels::qat_g256_gemm(q, rows, q4->n, q4->k, S.qat_aq, S.qat_sa, S.qat_rs, q4->w, q4->s, q4->corr, cout, ldc);
+         return;
+       }
+       kernels::w4a8_qat_pf(q, rows, a, q4->k, q4->w, q4->s, q4->o, cout, q4->n, q4->k, -1);
+@@ -2195,7 +2201,7 @@ struct EngineModel::Impl {
+                 bf16 *fd = sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c);
+                 dflash->capture(c, q, feat_of[static_cast<size_t>(l - 1)], S.res + static_cast<size_t>(r0) * D, m, fd + static_cast<size_t>(r0) * fcols);
+               }
+-              kernels::onednn_qat_g256_gemm(q, m, w.qkvg4.n, w.qkvg4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr,
++              kernels::qat_g256_gemm(q, m, w.qkvg4.n, w.qkvg4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr,
+                                             S.qkvg_f + static_cast<size_t>(r0) * QKVGl_w, QKVGl_w);
+               break;
+             }
+@@ -2247,19 +2253,19 @@ struct EngineModel::Impl {
+               break;
+             }
+             case 2:
+-              kernels::onednn_qat_g256_gemm(q, m, w.o4.n, w.o4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.o4.w, w.o4.s, w.o4.corr,
++              kernels::qat_g256_gemm(q, m, w.o4.n, w.o4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.o4.w, w.o4.s, w.o4.corr,
+                                             S.o_f + static_cast<size_t>(r0) * D, D);
+               send1(c, i, r0, m, use);
+               break;
+             case 3: mid(c, i, r0, m, use); break;
+             case 4: tail(c, i, r0, m, use, LaneTail{w.post_attn, w.pre_ffn, true, true, false}); break;
+             case 5:
+-              kernels::onednn_qat_g256_gemm(q, m, w.mlp_gu4.n, w.mlp_gu4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr,
++              kernels::qat_g256_gemm(q, m, w.mlp_gu4.n, w.mlp_gu4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.mlp_gu4.w, w.mlp_gu4.s, w.mlp_gu4.corr,
+                                             S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, 2 * Il_c);
+               gpu::swiglu_qat_prequant(q, S.gu_f + static_cast<size_t>(r0) * 2 * Il_c, Il_c, m, aqp(c, r0), sap(c, r0), rsp(c, r0));
+               break;
+             case 6:
+-              kernels::onednn_qat_g256_gemm(q, m, w.down4.n, w.down4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.down4.w, w.down4.s, w.down4.corr,
++              kernels::qat_g256_gemm(q, m, w.down4.n, w.down4.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.down4.w, w.down4.s, w.down4.corr,
+                                             S.o_f + static_cast<size_t>(r0) * D, D);
+               send1(c, i, r0, m, use);
+               break;
+@@ -2331,7 +2337,7 @@ struct EngineModel::Impl {
+         sycl::queue &q = fab.compute(static_cast<size_t>(c));
+         const bool fused_qkvg = can_qat_qkvg(c, l);
+         if (fused_qkvg) {
+-          kernels::onednn_qat_g256_gemm(q, cnt, w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs,
++          kernels::qat_g256_gemm(q, cnt, w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs,
+                                         w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
+         } else {
+           gemm(c, w.q, &w.q4, &w.q_m, S.xn, S.q_f, cnt, QDl);
+@@ -2497,7 +2503,7 @@ struct EngineModel::Impl {
+               fab.compute(static_cast<size_t>(c)), S.o_f, tp_col ? &S.wire : nullptr, par,
+               S.res, w.post_attn, w.pre_ffn, D, cfg.post_norm_eps, cfg.rms_eps, cnt, true,
+               do_qat ? nullptr : S.xn,
+-              do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D);
++              do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D, preload_of(w.mlp_gu4, rows));
+         }
+         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }
+         bool ran_pq = false;
+@@ -2607,7 +2613,8 @@ struct EngineModel::Impl {
+               fab.compute(static_cast<size_t>(c)), S.o_f, tp_col ? &S.wire : nullptr, par,
+               S.res, w.post_ffn, next_norm, D, cfg.post_norm_eps, cfg.rms_eps, cnt, next_centered,
+               (do_qat && !keep_xn) ? nullptr : S.xn,
+-              do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D);
++              do_qat ? S.qat_aq : nullptr, do_qat ? S.qat_sa : nullptr, do_qat ? S.qat_rs : nullptr, ng_pad_D,
++              next_is_layer ? preload_of(S.layers[static_cast<size_t>(l + 1)].qkvg4, rows) : preload_of(S.head4, rows));
+         }
+         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }
+       } else {
+@@ -2663,7 +2670,7 @@ struct EngineModel::Impl {
+             if (can_qat_head(c)) {
+               if (!qat_ready_head[static_cast<size_t>(c)]) kernels::onednn_qat_g256_quant_rowsum(qc, S.xn, rows, D, S.qat_aq, S.qat_sa, S.qat_rs);
+               qat_ready_head[static_cast<size_t>(c)] = false;
+-              kernels::onednn_qat_g256_gemm(qc, rows, Vl, D, S.qat_aq, S.qat_sa, S.qat_rs, S.head4.w, S.head4.s, S.head4.corr, ld, Vl);
++              kernels::qat_g256_gemm(qc, rows, Vl, D, S.qat_aq, S.qat_sa, S.qat_rs, S.head4.w, S.head4.s, S.head4.corr, ld, Vl);
+             } else {
+               gemm(c, S.head, nullptr, &S.head_m, S.xn, ld, rows, Vl);
+             }
+@@ -2674,7 +2681,7 @@ struct EngineModel::Impl {
+           if (can_qat_head(lr)) {
+             if (!qat_ready_head[static_cast<size_t>(lr)]) kernels::onednn_qat_g256_quant_rowsum(fab.compute(0), L.xn, rows, D, L.qat_aq, L.qat_sa, L.qat_rs);
+             qat_ready_head[static_cast<size_t>(lr)] = false;
+-            kernels::onednn_qat_g256_gemm(fab.compute(0), rows, V, D, L.qat_aq, L.qat_sa, L.qat_rs, L.head4.w, L.head4.s, L.head4.corr, ld, V);
++            kernels::qat_g256_gemm(fab.compute(0), rows, V, D, L.qat_aq, L.qat_sa, L.qat_rs, L.head4.w, L.head4.s, L.head4.corr, ld, V);
+           } else {
+             gemm(0, L.head, nullptr, &L.head_m, L.xn, ld, rows, V);
+           }
+@@ -2777,7 +2784,7 @@ struct EngineModel::Impl {
+         sycl::queue &qc = fab.compute(static_cast<size_t>(c));
+         if (qat_head && qat_onednn && S.head4.corr) {
+           kernels::onednn_qat_g256_quant_rowsum(qc, S.xn + static_cast<size_t>(last_row) * D, 1, D, S.qat_aq, S.qat_sa, S.qat_rs);
+-          kernels::onednn_qat_g256_gemm(qc, 1, Vl, D, S.qat_aq, S.qat_sa, S.qat_rs, S.head4.w, S.head4.s, S.head4.corr, S.logits_d, Vl);
++          kernels::qat_g256_gemm(qc, 1, Vl, D, S.qat_aq, S.qat_sa, S.qat_rs, S.head4.w, S.head4.s, S.head4.corr, S.logits_d, Vl);
+         } else {
+           gemm(c, S.head, nullptr, &S.head_m, S.xn + static_cast<size_t>(last_row) * D, S.logits_d, 1, Vl);
+         }
+@@ -2789,7 +2796,7 @@ struct EngineModel::Impl {
+     } else {
+       if (qat_head && qat_onednn && L.head4.corr) {
+         kernels::onednn_qat_g256_quant_rowsum(fab.compute(static_cast<size_t>(lr)), L.xn + static_cast<size_t>(last_row) * D, 1, D, L.qat_aq, L.qat_sa, L.qat_rs);
+-        kernels::onednn_qat_g256_gemm(fab.compute(static_cast<size_t>(lr)), 1, V, D, L.qat_aq, L.qat_sa, L.qat_rs, L.head4.w, L.head4.s, L.head4.corr, L.logits_d, V);
++        kernels::qat_g256_gemm(fab.compute(static_cast<size_t>(lr)), 1, V, D, L.qat_aq, L.qat_sa, L.qat_rs, L.head4.w, L.head4.s, L.head4.corr, L.logits_d, V);
+       } else {
+         gemm(lr, L.head, nullptr, &L.head_m, L.xn + static_cast<size_t>(last_row) * D, L.logits_d, 1, V);
+       }
+diff --git a/src/arch/muse/serve.cpp b/src/arch/muse/serve.cpp
+index 40fbd82..7a3989f 100644
+--- a/src/arch/muse/serve.cpp
++++ b/src/arch/muse/serve.cpp
+@@ -82,7 +82,7 @@ class Backend final : public serve::Backend {
+  public:
+   explicit Backend(const serve::Options &o) {
+     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
+-    fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o.tp, o.card, "muse", true, true), false);
++    fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o.tp, o.card, "muse", true, true), std::getenv("XEN_MUSE_KPROF") != nullptr);
+     EngineOptions eo;
+     eo.slots = o.slots;
+     eo.context = o.context;
+diff --git a/src/arch/muse/vision.cpp b/src/arch/muse/vision.cpp
+index 561ad37..977ce83 100644
+--- a/src/arch/muse/vision.cpp
++++ b/src/arch/muse/vision.cpp
+@@ -581,6 +581,7 @@ struct MuseVisionEncoder::Impl {
+   // Host weights (used in CPU offload mode; released after GPU upload in GPU mode)
+   struct CpuQ8Mat {
+     std::vector<int8_t> w;
++    std::vector<uint16_t> wb;  // bf16 weights instead of w and s
+     std::vector<float> s;
+     std::vector<float> b;
+   };
+@@ -596,6 +597,7 @@ struct MuseVisionEncoder::Impl {
+   // GPU weights & scratch (Card 0 only; untouched when cpu_offload == true)
+   struct GpuQ8Mat {
+     int8_t *w = nullptr;
++    bf16 *wb = nullptr;  // bf16 weights instead of w and s
+     float *s = nullptr;
+     bf16 *b = nullptr;
+   };
+@@ -615,6 +617,7 @@ struct MuseVisionEncoder::Impl {
+   int scratch_n = 0;
+   int scratch_m = 0;
+   bf16 *g_pv = nullptr, *g_x0 = nullptr, *g_x1 = nullptr, *g_xn = nullptr;
++  float *g_r0 = nullptr, *g_r1 = nullptr;  // the residual stream in fp32
+   bf16 *g_qkv = nullptr, *g_o = nullptr, *g_mlp = nullptr;
+   bf16 *g_shuf = nullptr, *g_ad1 = nullptr, *g_ad2 = nullptr, *g_out = nullptr;
+   bf16 *g_pos_w = nullptr;
+@@ -652,6 +655,8 @@ struct MuseVisionEncoder::Impl {
+     g_x0 = gpu_alloc<bf16>(static_cast<size_t>(sn) * H, gpu_scratch_allocs);
+     g_x1 = gpu_alloc<bf16>(static_cast<size_t>(sn) * H, gpu_scratch_allocs);
+     g_xn = gpu_alloc<bf16>(static_cast<size_t>(sn) * H, gpu_scratch_allocs);
++    g_r0 = gpu_alloc<float>(static_cast<size_t>(sn) * H, gpu_scratch_allocs);
++    g_r1 = gpu_alloc<float>(static_cast<size_t>(sn) * H, gpu_scratch_allocs);
+     g_qkv = gpu_alloc<bf16>(static_cast<size_t>(sn) * 3 * H, gpu_scratch_allocs);
+     g_o = gpu_alloc<bf16>(static_cast<size_t>(sn) * H, gpu_scratch_allocs);
+     g_mlp = gpu_alloc<bf16>(static_cast<size_t>(sn) * I, gpu_scratch_allocs);
+@@ -683,7 +688,9 @@ struct MuseVisionEncoder::Impl {
+   void load_pack(const std::string &pack_dir) {
+     const auto t0 = std::chrono::steady_clock::now();
+     const std::string cfg_path = (fs::path(pack_dir) / "vision_config.json").string();
+-    const std::string st_path = (fs::path(pack_dir) / "muse_vision_q8g128.safetensors").string();
++    // muse_vision_bf16.safetensors: the checkpoint's own bf16 weights (same names, no .scale), preferred when present
++    const fs::path full = fs::path(pack_dir) / "muse_vision_bf16.safetensors";
++    const std::string st_path = fs::exists(full) ? full.string() : (fs::path(pack_dir) / "muse_vision_q8g128.safetensors").string();
+     cfg = load_vision_config(cfg_path);
+     stats.cpu_offload = cpu_offload;
+     stats.layers = cfg.layers;
+@@ -730,7 +737,13 @@ struct MuseVisionEncoder::Impl {
+         stats.host_bytes += dst.size() * sizeof(float);
+       };
+       auto read_q8 = [&](const std::string &prefix, CpuQ8Mat &m) {
+-        read_raw(prefix + ".weight", tmp);
++        if (read_raw(prefix + ".weight", tmp).dtype == model::DType::bf16) {
++          m.wb.resize(tmp.size() / 2);
++          std::memcpy(m.wb.data(), tmp.data(), tmp.size());
++          stats.host_bytes += tmp.size();
++          read_f32(prefix + ".bias", m.b);
++          return;
++        }
+         m.w.resize(tmp.size());
+         std::memcpy(m.w.data(), tmp.data(), tmp.size());
+         stats.host_bytes += m.w.size();
+@@ -782,6 +795,12 @@ struct MuseVisionEncoder::Impl {
+       };
+       auto upload_q8 = [&](const std::string &prefix, GpuQ8Mat &m) {
+         const auto &tw = read_raw(prefix + ".weight", tmp);
++        if (tw.dtype == model::DType::bf16) {
++          m.wb = gpu_alloc<bf16>(tmp.size() / 2, gpu_weight_allocs);
++          q.memcpy(m.wb, tmp.data(), tmp.size()).wait();
++          m.b = upload_bf16(prefix + ".bias");
++          return;
++        }
+         if (tw.dtype != model::DType::i8) vfail("expected I8 for " + prefix + ".weight");
+         m.w = gpu_alloc<int8_t>(tmp.size(), gpu_weight_allocs);
+         q.memcpy(m.w, tmp.data(), tmp.size()).wait();
+@@ -844,14 +863,19 @@ struct MuseVisionEncoder::Impl {
+     // Patch embed + pos_emb + ln_pre + window permute
+     kernels::vit_linear(q, N, H, Pdim, g_pv, Pdim, g_patch_w, nullptr, kernels::VitAct::none, nullptr, g_x0, H);
+     kernels::vit_pos_add(q, N, H, g_pos_table, g_pos_idx, g_pos_w, g_x0);
+-    kernels::vit_layer_norm(q, N, H, g_x0, g_ln_pre_w, g_ln_pre_b, cfg.ln_eps, g_x1);
+-    gpu_gather_rows_bf16(q, N, H, g_x1, g_win_idx, g_x0);
++    kernels::vit_layer_norm(q, N, H, g_x0, g_ln_pre_w, g_ln_pre_b, cfg.ln_eps, g_r1);
++    auto words = [](float *p) { return reinterpret_cast<bf16 *>(p); };  // the row gather only copies bits: an fp32 row is 2 H words
++    gpu_gather_rows_bf16(q, N, 2 * H, words(g_r1), g_win_idx, words(g_r0));
++    auto weights = [&](const GpuQ8Mat &m, int rows, int cols) -> const bf16 * {
++      if (m.wb) return m.wb;
++      gpu_dequant_s8_g128_to_bf16(q, rows, cols, m.w, m.s, g_w_tmp);
++      return g_w_tmp;
++    };
+ 
+     for (int l = 0; l < cfg.layers; ++l) {
+       const auto &L = g_layers[static_cast<size_t>(l)];
+-      kernels::vit_layer_norm(q, N, H, g_x0, L.n1_w, L.n1_b, cfg.ln_eps, g_xn);
+-      gpu_dequant_s8_g128_to_bf16(q, 3 * H, H, L.qkv.w, L.qkv.s, g_w_tmp);
+-      kernels::vit_linear(q, N, 3 * H, H, g_xn, H, g_w_tmp, L.qkv.b, kernels::VitAct::none, nullptr, g_qkv, 3 * H);
++      kernels::vit_layer_norm(q, N, H, g_r0, L.n1_w, L.n1_b, cfg.ln_eps, g_xn);
++      kernels::vit_linear(q, N, 3 * H, H, g_xn, H, weights(L.qkv, 3 * H, H), L.qkv.b, kernels::VitAct::none, nullptr, g_qkv, 3 * H);
+       kernels::vit_rope(q, N, heads, hd, g_cos, g_sin, g_qkv);
+       if (cfg.is_full_attn[static_cast<size_t>(l)]) {
+         kernels::vit_attention(q, N, heads, hd, g_qkv, g_attn_scale, g_o);
+@@ -863,18 +887,15 @@ struct MuseVisionEncoder::Impl {
+                                    g_o + static_cast<size_t>(s0) * H);
+         }
+       }
+-      gpu_dequant_s8_g128_to_bf16(q, H, H, L.proj.w, L.proj.s, g_w_tmp);
+-      kernels::vit_linear(q, N, H, H, g_o, H, g_w_tmp, L.proj.b, kernels::VitAct::none, g_x0, g_x1, H);
+-      kernels::vit_layer_norm(q, N, H, g_x1, L.n2_w, L.n2_b, cfg.ln_eps, g_xn);
+-      gpu_dequant_s8_g128_to_bf16(q, I, H, L.fc1.w, L.fc1.s, g_w_tmp);
+-      kernels::vit_linear(q, N, I, H, g_xn, H, g_w_tmp, L.fc1.b, kernels::VitAct::gelu_erf, nullptr, g_mlp, I);
+-      gpu_dequant_s8_g128_to_bf16(q, H, I, L.fc2.w, L.fc2.s, g_w_tmp);
+-      kernels::vit_linear(q, N, H, I, g_mlp, I, g_w_tmp, L.fc2.b, kernels::VitAct::none, g_x1, g_x0, H);
++      kernels::vit_linear_f32(q, N, H, H, g_o, H, weights(L.proj, H, H), L.proj.b, g_r0, g_r1, H);
++      kernels::vit_layer_norm(q, N, H, g_r1, L.n2_w, L.n2_b, cfg.ln_eps, g_xn);
++      kernels::vit_linear(q, N, I, H, g_xn, H, weights(L.fc1, I, H), L.fc1.b, kernels::VitAct::gelu_erf, nullptr, g_mlp, I);
++      kernels::vit_linear_f32(q, N, H, I, g_mlp, I, weights(L.fc2, H, I), L.fc2.b, g_r1, g_r0, H);
+     }
+ 
+     // Unpermute + ln_post + dim-major 2x2 pixel_shuffle + adapter + projection + perception_emb_norm
+-    gpu_gather_rows_bf16(q, N, H, g_x0, g_inv_idx, g_x1);
+-    kernels::vit_layer_norm(q, N, H, g_x1, g_ln_post_w, g_ln_post_b, cfg.ln_eps, g_x0);
++    gpu_gather_rows_bf16(q, N, 2 * H, words(g_r0), g_inv_idx, words(g_r1));
++    kernels::vit_layer_norm(q, N, H, g_r1, g_ln_post_w, g_ln_post_b, cfg.ln_eps, g_x0);
+     gpu_pixel_shuffle_2x2_bf16(q, M, H, g_x0, g_shuf_idx, g_shuf);
+     kernels::vit_linear(q, M, cfg.projector_hidden, cfg.out_hidden, g_shuf, cfg.out_hidden, g_ad1_w, nullptr,
+                         kernels::VitAct::gelu_erf, nullptr, g_ad1, cfg.projector_hidden);
+@@ -888,6 +909,13 @@ struct MuseVisionEncoder::Impl {
+     q.memcpy(out_bf16.data(), g_out, out_bf16.size() * 2).wait();
+   }
+ 
++  void cpu_weights(const CpuQ8Mat &m, int n, int k, int nt) {
++    if (m.wb.empty()) return cpu_dequant_s8_g128_to_f32(n, k, m.w.data(), m.s.data(), h_w_tmp.data(), nt);
++    cpu_parallel_for(n, nt, [&](int r0, int r1) {
++      for (size_t i = static_cast<size_t>(r0) * k; i < static_cast<size_t>(r1) * k; ++i) h_w_tmp[i] = kernels::bf16_value(m.wb[i]);
++    });
++  }
++
+   void run_cpu(const float *pv_f32, const GridPlan &g, std::vector<uint16_t> &out_bf16) {
+     const int N = g.n_patches, M = g.n_merged;
+     const int H = cfg.hidden, I = cfg.intermediate, Pdim = cfg.patch_dim();
+@@ -931,7 +959,7 @@ struct MuseVisionEncoder::Impl {
+     for (int l = 0; l < cfg.layers; ++l) {
+       const auto &L = h_layers[static_cast<size_t>(l)];
+       cpu_layer_norm(N, H, x0.data(), L.n1_w.data(), L.n1_b.data(), cfg.ln_eps, xn.data(), nt);
+-      cpu_dequant_s8_g128_to_f32(3 * H, H, L.qkv.w.data(), L.qkv.s.data(), h_w_tmp.data(), nt);
++      cpu_weights(L.qkv, 3 * H, H, nt);
+       kernels::vit_linear_cpu(N, 3 * H, H, xn.data(), H, h_w_tmp.data(), L.qkv.b.data(), kernels::VitAct::none, nullptr, qkv.data(), 3 * H);
+       cpu_rope_inplace(N, heads, hd, g.rope_cos.data(), g.rope_sin.data(), qkv.data(), nt);
+       if (cfg.is_full_attn[static_cast<size_t>(l)]) {
+@@ -944,12 +972,12 @@ struct MuseVisionEncoder::Impl {
+                                 o.data() + static_cast<size_t>(s0) * H, nt);
+         }
+       }
+-      cpu_dequant_s8_g128_to_f32(H, H, L.proj.w.data(), L.proj.s.data(), h_w_tmp.data(), nt);
++      cpu_weights(L.proj, H, H, nt);
+       kernels::vit_linear_cpu(N, H, H, o.data(), H, h_w_tmp.data(), L.proj.b.data(), kernels::VitAct::none, x0.data(), x1.data(), H);
+       cpu_layer_norm(N, H, x1.data(), L.n2_w.data(), L.n2_b.data(), cfg.ln_eps, xn.data(), nt);
+-      cpu_dequant_s8_g128_to_f32(I, H, L.fc1.w.data(), L.fc1.s.data(), h_w_tmp.data(), nt);
++      cpu_weights(L.fc1, I, H, nt);
+       kernels::vit_linear_cpu(N, I, H, xn.data(), H, h_w_tmp.data(), L.fc1.b.data(), kernels::VitAct::gelu_erf, nullptr, mlp.data(), I);
+-      cpu_dequant_s8_g128_to_f32(H, I, L.fc2.w.data(), L.fc2.s.data(), h_w_tmp.data(), nt);
++      cpu_weights(L.fc2, H, I, nt);
+       kernels::vit_linear_cpu(N, H, I, mlp.data(), I, h_w_tmp.data(), L.fc2.b.data(), kernels::VitAct::none, x1.data(), x0.data(), H);
+     }
+ 
+@@ -1196,7 +1224,7 @@ const uint16_t *MuseVisionStore::row_ptr(int64_t row) const {
+ 
+ std::string resolve_vision_pack_dir(const std::string &vision_model_opt, const std::string &model_dir) {
+   auto has_pack = [](const fs::path &d) {
+-    return fs::exists(d / "muse_vision_q8g128.safetensors") && fs::exists(d / "vision_config.json");
++    return (fs::exists(d / "muse_vision_q8g128.safetensors") || fs::exists(d / "muse_vision_bf16.safetensors")) && fs::exists(d / "vision_config.json");
+   };
+   if (!vision_model_opt.empty()) {
+     if (has_pack(fs::path(vision_model_opt))) return vision_model_opt;
+diff --git a/src/kernels/CMakeLists.txt b/src/kernels/CMakeLists.txt
+index 10bc755..4513118 100644
+--- a/src/kernels/CMakeLists.txt
++++ b/src/kernels/CMakeLists.txt
+@@ -7,7 +7,7 @@
+ # the threads per EU, which slows a kernel that does not spill.
+ 
+ xenithium_kernel_family(gemm
+-  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp
++  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp qat_rows.cpp
+   XL      w4a16_rows.cpp onednn_pf.cpp
+   REF     lora_ref.cpp)
+ xenithium_kernel_family(attention
+diff --git a/src/kernels/encoder/vit.cpp b/src/kernels/encoder/vit.cpp
+index ff89faf..7d0604d 100644
+--- a/src/kernels/encoder/vit.cpp
++++ b/src/kernels/encoder/vit.cpp
+@@ -70,4 +70,43 @@ sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const vit_bf16 *x, cons
+   });
+ }
+ 
++template <class In, class Out>
++class VitLnTK;
++namespace {
++template <class In, class Out>
++sycl::event layer_norm_t(sycl::queue &q, int m, int n, const In *x, const float *gamma, const float *beta, float eps, Out *y) {
++  constexpr int L = 16;
++  return q.submit([&](sycl::handler &h) {
++    sycl::local_accessor<float, 1> part(sycl::range<1>(L), h);
++    h.parallel_for<VitLnTK<In, Out>>(sycl::nd_range<1>(static_cast<size_t>(m) * L, L), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++      const size_t r = it.get_group(0);
++      const int l = static_cast<int>(it.get_local_id(0));
++      const In *xr = x + r * n;
++      float s = 0.f;
++      for (int c = l; c < n; c += L) s += static_cast<float>(xr[c]);
++      part[l] = s;
++      sycl::group_barrier(it.get_group());
++      float sum = 0.f;
++      for (int k = 0; k < L; ++k) sum += part[k];
++      namespace imf = sycl::ext::intel::math;  // IEEE division / sqrt (the plain operators are approximate on the card)
++      const float mean = imf::fdiv_rn(sum, static_cast<float>(n));
++      sycl::group_barrier(it.get_group());
++      s = 0.f;
++      for (int c = l; c < n; c += L) {
++        const float d = static_cast<float>(xr[c]) - mean;
++        s += d * d;
++      }
++      part[l] = s;
++      sycl::group_barrier(it.get_group());
++      float ss = 0.f;
++      for (int k = 0; k < L; ++k) ss += part[k];
++      const float rstd = imf::fdiv_rn(1.f, imf::fsqrt_rn(imf::fdiv_rn(ss, static_cast<float>(n)) + eps));
++      for (int c = l; c < n; c += L) y[r * n + c] = Out(sycl::fma((static_cast<float>(xr[c]) - mean) * rstd, gamma[c], beta[c]));
++    });
++  });
++}
++}  // namespace
++sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const float *x, const float *gamma, const float *beta, float eps, vit_bf16 *y) { return layer_norm_t(q, m, n, x, gamma, beta, eps, y); }
++sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const vit_bf16 *x, const float *gamma, const float *beta, float eps, float *y) { return layer_norm_t(q, m, n, x, gamma, beta, eps, y); }
++
+ }  // namespace xenithium::kernels
+diff --git a/src/kernels/encoder/vit_onednn.cpp b/src/kernels/encoder/vit_onednn.cpp
+index 967a188..91c4b61 100644
+--- a/src/kernels/encoder/vit_onednn.cpp
++++ b/src/kernels/encoder/vit_onednn.cpp
+@@ -143,6 +143,29 @@ sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, i
+   return dnnl::sycl_interop::execute(it->second, d.st, args);
+ }
+ 
++sycl::event vit_linear_f32(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, int lda, const vit_bf16 *w, const vit_bf16 *bias,
++                       const float *res, float *out, int ldo) {
++  std::lock_guard<std::mutex> lk(g_mu);
++  Dev &d = dev_of(q);
++  const md amd({m, k}, dt::bf16, dnnl::memory::dims{lda, 1}), wmd({k, n}, dt::bf16, tag::ba), bmd({1, n}, dt::bf16, tag::ab),
++      omd({m, n}, dt::f32, dnnl::memory::dims{ldo, 1});
++  const auto key = std::make_tuple(m, n, k, lda, ldo, 16 | (bias ? 8 : 0), res ? 1 : 0);
++  auto it = d.mm.find(key);
++  if (it == d.mm.end()) {
++    dnnl::primitive_attr attr;
++    attr.set_deterministic(true);  // small-m calls (the merger's 1 / 4 rows) otherwise take split-k with atomic sums
++    dnnl::post_ops po;
++    if (res) po.append_binary(dnnl::algorithm::binary_add, omd);
++    attr.set_post_ops(po);
++    const dnnl::matmul::primitive_desc pd = bias ? dnnl::matmul::primitive_desc(d.eng, amd, wmd, bmd, omd, attr) : dnnl::matmul::primitive_desc(d.eng, amd, wmd, omd, attr);
++    it = d.mm.emplace(key, dnnl::matmul(pd)).first;
++  }
++  std::unordered_map<int, dnnl::memory> args = {{DNNL_ARG_SRC, mem(d, amd, a)}, {DNNL_ARG_WEIGHTS, mem(d, wmd, w)}, {DNNL_ARG_DST, mem(d, omd, out)}};
++  if (bias) args[DNNL_ARG_BIAS] = mem(d, bmd, bias);
++  if (res) args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1] = mem(d, omd, res);
++  return dnnl::sycl_interop::execute(it->second, d.st, args);
++}
++
+ sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o) {
+   std::lock_guard<std::mutex> lk(g_mu);
+   Dev &d = dev_of(q);
+diff --git a/src/kernels/gemm/qat_fast_esimd.hpp b/src/kernels/gemm/qat_fast_esimd.hpp
+new file mode 100644
+index 0000000..9c95104
+--- /dev/null
++++ b/src/kernels/gemm/qat_fast_esimd.hpp
+@@ -0,0 +1,171 @@
++// s8 x s4 GEMM with group-256 scales for up to 16 rows (one decode or verify step), written for the 20-core B65, where a step is bound by load latency:
++//  * a thread owns 8*RB outputs and one contiguous run of 256-groups, read as 64-byte-wide 2D blocks (128 codes), so no cache line is fetched by two threads;
++//  * its weight loads are issued G blocks ahead of the math; the integer sums run over a whole 256-group before the one float multiply;
++//  * the zero-point term (row sums x corr) is added in the same pass instead of by a second GEMM over the output.
++// y[m][n] = sum_g sa[m][g] * s[g][n] * sum_{k in g} aq[m][k] * w[n][k]  +  sum_g rs[m][g] * corr[g][n]
++#pragma once
++#include <sycl/ext/intel/esimd.hpp>
++#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
++#include <sycl/ext/oneapi/bfloat16.hpp>
++#include <sycl/sycl.hpp>
++
++namespace xenithium::kernels::qatfast {
++
++template <int RB, int KS, int G, int PF = 0>
++sycl::event gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const sycl::ext::oneapi::bfloat16 *rs, int ng_pad, const uint8_t *w,
++                 const sycl::half *s256, const sycl::ext::oneapi::bfloat16 *corr, float *out, int ldc) {
++  namespace esimd = sycl::ext::intel::esimd;
++  namespace xmx = sycl::ext::intel::esimd::xmx;
++  namespace xes = sycl::ext::intel::experimental::esimd;
++  constexpr int ROWS = RB * 8;
++  static_assert(G == 1 || G == 2 || G == 4);  // blocks of 128 codes loaded together (2 = one group)
++  const int ng = k / 256, tiles = (n + ROWS - 1) / ROWS;
++  const uint32_t pitch_w = static_cast<uint32_t>(k / 2 - 1), h_w = static_cast<uint32_t>(n - 1), pitch_a = static_cast<uint32_t>(k - 1);
++  const auto *corr16 = reinterpret_cast<const uint16_t *>(corr);
++  const auto *rs16 = reinterpret_cast<const uint16_t *>(rs);
++  return q.submit([&](sycl::handler &h) {
++    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(tiles) * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++      if constexpr (KS > 1) esimd::slm_init<ROWS * 16 * KS * sizeof(float)>();
++      const int r0 = static_cast<int>(it.get_group(0)) * ROWS, ks = static_cast<int>(it.get_local_id(0));
++      constexpr int GG = G >= 2 ? G / 2 : 1;  // groups per load batch
++      const int gb = ng * ks / KS, ge = ng * (ks + 1) / KS;
++      esimd::simd<float, 128> acc[RB];
++#pragma unroll
++      for (int rb = 0; rb < RB; ++rb) acc[rb] = 0.f;
++      xes::config_2d_mem_access<int8_t, 64, 8, 1> cw(reinterpret_cast<const int8_t *>(w), pitch_w, h_w, pitch_w, 0, 0);
++      xes::config_2d_mem_access<int32_t, 8, 16, 1> ca(reinterpret_cast<const int32_t *>(aq), pitch_a, 15u, pitch_a, 0, 0);
++      const esimd::simd<uint32_t, 16> tok(0u, 1u);
++      auto pre_a = [&](int g) SYCL_ESIMD_FUNCTION {  // one group of 16 rows: 4 KB of codes, then its scales and row sums
++        xes::config_2d_mem_access<int8_t, 64, 8, 1> cp(aq, pitch_a, 15u, pitch_a, 0, 0);
++#pragma unroll
++        for (int x = 0; x < 4; ++x) {
++          cp.set_x(static_cast<uint32_t>(g * 256 + x * 64));
++#pragma unroll
++          for (int y = 0; y < 2; ++y) {
++            cp.set_y(static_cast<uint32_t>(y * 8));
++            xes::lsc_prefetch_2d<int8_t, 64, 8, 1, false, false, esimd::cache_hint::cached, esimd::cache_hint::cached>(cp);
++          }
++        }
++        constexpr esimd::properties L12{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
++        if ((g & 7) == 0 || g == gb) {
++          esimd::prefetch<float, 16>(sa, (tok * static_cast<uint32_t>(ng) + static_cast<uint32_t>(g)) * 4u, L12);
++          esimd::prefetch<uint32_t, 16>(reinterpret_cast<const uint32_t *>(rs16), (tok * static_cast<uint32_t>(ng_pad) + static_cast<uint32_t>(g & ~1)) * 2u, L12);
++        }
++      };
++      if constexpr (PF > 0)
++        for (int g = gb; g < ge && g < gb + PF; ++g) pre_a(g);
++      auto load_w = [&](int blk, esimd::simd<int8_t, 512> *t) SYCL_ESIMD_FUNCTION {
++        cw.set_x(static_cast<uint32_t>(blk * 64));
++#pragma unroll
++        for (int rb = 0; rb < RB; ++rb) {
++          cw.set_y(static_cast<uint32_t>(r0 + rb * 8));
++          t[rb] = xes::lsc_load_2d<int8_t, 64, 8, 1, false, false, esimd::cache_hint::cached, esimd::cache_hint::cached>(cw);
++        }
++      };
++      auto math = [&](int blk, const esimd::simd<int8_t, 512> *t, esimd::simd<int32_t, 128> *ci) SYCL_ESIMD_FUNCTION {
++#pragma unroll
++        for (int d = 0; d < 4; ++d) {  // 32 codes each: 16 bytes of every row
++          ca.set_x(static_cast<uint32_t>((blk * 4 + d) * 8));
++          ca.set_y(0u);
++          esimd::simd<int32_t, 128> b = xes::lsc_load_2d<int32_t, 8, 16, 1, true, false, esimd::cache_hint::cached, esimd::cache_hint::cached>(ca);  // transposed: [8 k-quads][16 rows]
++#pragma unroll
++          for (int rb = 0; rb < RB; ++rb) {
++            esimd::simd<int8_t, 512> tt = t[rb];
++            esimd::simd<int64_t, 16> al = tt.template bit_cast_view<int64_t>().template replicate_vs_w_hs<8, 8, 2, 1>(d * 2);
++            ci[rb] = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s4>(
++                ci[rb], b.template bit_cast_view<int8_t>().read(), al.template bit_cast_view<int8_t>().read());
++          }
++        }
++      };
++      auto fold = [&](int g, esimd::simd<int32_t, 128> *ci) SYCL_ESIMD_FUNCTION {
++        esimd::simd<float, 16> sx = esimd::gather<float, 16>(sa, (tok * static_cast<uint32_t>(ng) + static_cast<uint32_t>(g)) * 4u);
++        esimd::simd<uint16_t, 16> r16 = esimd::gather<uint16_t, 16>(rs16, (tok * static_cast<uint32_t>(ng_pad) + static_cast<uint32_t>(g)) * 2u);
++        esimd::simd<uint32_t, 16> r32 = r16;
++        r32 <<= 16;
++        esimd::simd<float, 16> rx = r32.template bit_cast_view<float>().read();
++        esimd::simd<sycl::half, ROWS> sh = esimd::block_load<sycl::half, ROWS>(s256 + static_cast<size_t>(g) * n + r0, esimd::properties{esimd::alignment<2>});
++        esimd::simd<float, ROWS> sw = sh;
++        esimd::simd<uint16_t, ROWS> c16 = esimd::block_load<uint16_t, ROWS>(corr16 + static_cast<size_t>(g) * n + r0, esimd::properties{esimd::alignment<2>});
++        esimd::simd<uint32_t, ROWS> c32 = c16;
++        c32 <<= 16;
++        esimd::simd<float, ROWS> cw32 = c32.template bit_cast_view<float>().read();
++        const esimd::simd<float, 128> sx8 = sx.template replicate<8>(), rx8 = rx.template replicate<8>();
++#pragma unroll
++        for (int rb = 0; rb < RB; ++rb) {
++          esimd::simd<float, 128> f = ci[rb];
++          esimd::simd<float, 8> s8 = sw.template select<8, 1>(rb * 8), c8 = cw32.template select<8, 1>(rb * 8);
++          acc[rb] += f * (s8.template replicate_vs_w_hs<8, 1, 16, 0>(0) * sx8);
++          acc[rb] += c8.template replicate_vs_w_hs<8, 1, 16, 0>(0) * rx8;
++        }
++      };
++      if constexpr (G == 1) {
++        for (int g = gb; g < ge; ++g) {
++          if constexpr (PF > 0) if (g + PF < ge) pre_a(g + PF);
++          esimd::simd<int32_t, 128> ci[RB];
++#pragma unroll
++          for (int rb = 0; rb < RB; ++rb) ci[rb] = 0;
++#pragma unroll
++          for (int b = 0; b < 2; ++b) {
++            esimd::simd<int8_t, 512> t[RB];
++            load_w(g * 2 + b, t);
++            math(g * 2 + b, t, ci);
++          }
++          fold(g, ci);
++        }
++      } else {
++        int g = gb;
++        for (; g + GG <= ge; g += GG) {
++          if constexpr (PF > 0)
++            for (int j = 0; j < GG; ++j) if (g + j + PF < ge) pre_a(g + j + PF);
++          esimd::simd<int8_t, 512> t[GG * 2][RB];
++#pragma unroll
++          for (int b = 0; b < GG * 2; ++b) load_w(g * 2 + b, t[b]);
++#pragma unroll
++          for (int j = 0; j < GG; ++j) {
++            esimd::simd<int32_t, 128> ci[RB];
++#pragma unroll
++            for (int rb = 0; rb < RB; ++rb) ci[rb] = 0;
++            math((g + j) * 2, t[j * 2], ci);
++            math((g + j) * 2 + 1, t[j * 2 + 1], ci);
++            fold(g + j, ci);
++          }
++        }
++        if constexpr (GG > 1)
++          for (; g < ge; ++g) {
++            esimd::simd<int8_t, 512> t[2][RB];
++            load_w(g * 2, t[0]);
++            load_w(g * 2 + 1, t[1]);
++            esimd::simd<int32_t, 128> ci[RB];
++#pragma unroll
++            for (int rb = 0; rb < RB; ++rb) ci[rb] = 0;
++            math(g * 2, t[0], ci);
++            math(g * 2 + 1, t[1], ci);
++            fold(g, ci);
++          }
++      }
++      if constexpr (KS > 1) {
++#pragma unroll
++        for (int rb = 0; rb < RB; ++rb) esimd::slm_block_store<float, 128>(static_cast<uint32_t>((ks * RB + rb) * 512), acc[rb]);
++        esimd::barrier();
++      }
++      for (int rb = KS > 1 ? ks : 0; rb < RB; rb += KS) {
++        esimd::simd<float, 128> sum;
++        if constexpr (KS > 1) {
++          sum = esimd::slm_block_load<float, 128>(static_cast<uint32_t>(rb * 512));
++#pragma unroll
++          for (int s = 1; s < KS; ++s) sum += esimd::slm_block_load<float, 128>(static_cast<uint32_t>((s * RB + rb) * 512));
++        } else {
++          sum = acc[rb];
++        }
++        const int row = r0 + rb * 8;
++        if (row >= n) break;
++        for (int t = 0; t < m; ++t) {
++          esimd::simd<float, 8> o = sum.template select<8, 16>(t);
++          esimd::block_store<float, 8>(out + static_cast<size_t>(t) * ldc + row, o, esimd::properties{esimd::alignment<4>});
++        }
++      }
++    });
++  });
++}
++
++}  // namespace xenithium::kernels::qatfast
+diff --git a/src/kernels/gemm/qat_rows.cpp b/src/kernels/gemm/qat_rows.cpp
+new file mode 100644
+index 0000000..3dc1578
+--- /dev/null
++++ b/src/kernels/gemm/qat_rows.cpp
+@@ -0,0 +1,74 @@
++// Xenithium · s8 x s4 g256 GEMM for one decode or verify step (<= 16 rows): see qat_fast_esimd.hpp. Longer batches go to oneDNN.
++// Added in 2026 by dzbodula for the 20-core Arc Pro B65 (not upstream).
++#include "gemm/qat_fast_esimd.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "xenithium/kernels/gemm/onednn_pf.hpp"
++
++namespace xenithium::kernels {
++using bf16 = sycl::ext::oneapi::bfloat16;
++
++namespace {
++// XEN_MUSE_KPROF=1 (needs XEN_MUSE_GRAPHS=0): the card's own clock around the multiplications of 16-row steps
++struct KProf {
++  struct Rec { int kind; sycl::event e; };
++  std::mutex mu;
++  std::map<void *, std::vector<Rec>> by;  // one list per queue
++  bool on = std::getenv("XEN_MUSE_KPROF") != nullptr;
++  int prints = 0;
++  void add(sycl::queue &q, int kind, const sycl::event &e) {
++    if (q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) return;  // a recorded list has no times
++    std::lock_guard<std::mutex> lk(mu);
++    auto &v = by[static_cast<void *>(&q)];
++    v.push_back({kind, e});
++    if (v.size() < 209 * 40) return;
++    q.wait();
++    double dur[32] = {}, gap[32] = {};
++    int n[32] = {};
++    uint64_t last = 0;
++    for (auto &r : v) {
++      const uint64_t a = r.e.get_profiling_info<sycl::info::event_profiling::command_start>(), b = r.e.get_profiling_info<sycl::info::event_profiling::command_end>();
++      if (last && a > last && a - last < 1000000) { dur[r.kind] += double(b - a); gap[r.kind] += double(a - last); ++n[r.kind]; }
++      last = b;
++    }
++    std::fprintf(stderr, "KPROF queue %p:", static_cast<void *>(&q));
++    for (int k : {1, 2, 4, 8, 16}) if (n[k]) std::fprintf(stderr, "  [%d] %.1f us + %.1f us since the previous one (%d)", k, dur[k] / n[k] / 1e3, gap[k] / n[k] / 1e3, n[k]);
++    std::fprintf(stderr, "\n");
++    v.clear();
++  }
++};
++KProf &kprof() { static KProf p; return p; }
++}  // namespace
++
++static sycl::event qat_run(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const bf16 *rs, const uint8_t *w, const sycl::half *s256,
++                          const bf16 *corr, float *out, int ldc) {
++  // XEN_MUSE_FAST: a sum of 1 = q + k + v + gate, 2 = o, 4 = gate + up, 8 = down, 16 = head (0 = always oneDNN)
++  static const int mask = [] {
++    const char *v = std::getenv("XEN_MUSE_FAST");
++    return v ? std::atoi(v) : 31;
++  }();
++  const int kind = n > 65536 ? 16 : n >= 16384 ? 4 : (k >= 4096 && n < 6000) ? 1 : k > 6656 ? 8 : 2;
++  const bool on = (mask & kind) != 0;
++  // 2D block reads: 64-byte aligned surfaces, 16 activation rows readable behind aq / sa / rs (the engine allocates >= 256)
++  const bool fits = m >= 1 && m <= 16 && n % 16 == 0 && k % 256 == 0 && k >= 256 && reinterpret_cast<uintptr_t>(w) % 64 == 0 && reinterpret_cast<uintptr_t>(aq) % 64 == 0;
++  if (!on || !fits) return onednn_qat_g256_gemm(q, m, n, k, aq, sa, rs, w, s256, corr, out, ldc);
++  const int ngp = (k / 256 + 15) & ~15;
++  if (n >= 16384) return qatfast::gemm<2, 8, 2>(q, m, n, k, aq, sa, rs, ngp, w, s256, corr, out, ldc);                       // head, gate + up
++  if (k >= 4096 && n < 6000) return qatfast::gemm<2, 4, 2>(q, m, n, k, aq, sa, rs, ngp, w, s256, corr, out, ldc);            // q + k + v + gate
++  return qatfast::gemm<2, 2, 2>(q, m, n, k, aq, sa, rs, ngp, w, s256, corr, out, ldc);                                       // o, down
++}
++
++sycl::event qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const bf16 *rs, const uint8_t *w, const sycl::half *s256,
++                          const bf16 *corr, float *out, int ldc) {
++  sycl::event e = qat_run(q, m, n, k, aq, sa, rs, w, s256, corr, out, ldc);
++  if (kprof().on && m == 16) kprof().add(q, n > 65536 ? 16 : n >= 16384 ? 4 : (k >= 4096 && n < 6000) ? 1 : k > 6656 ? 8 : 2, e);
++  return e;
++}
++
++}  // namespace xenithium::kernels
+diff --git a/src/kernels/residual/muse_pair_norm.cpp b/src/kernels/residual/muse_pair_norm.cpp
+index 5094ab0..6e2f8bc 100644
+--- a/src/kernels/residual/muse_pair_norm.cpp
++++ b/src/kernels/residual/muse_pair_norm.cpp
+@@ -38,7 +38,9 @@ inline esimd::simd<float, kGroupCols> i8_exchange_256(
+     uint32_t *slot,
+     uint64_t wait_cycles,
+     uint32_t *error,
+-    uint32_t spin_backoff) SYCL_ESIMD_FUNCTION {
++    uint32_t spin_backoff,
++    const uint8_t *pre = nullptr,
++    int pre_n = 0) SYCL_ESIMD_FUNCTION {
+   esimd::simd<uint32_t, kI8CodeWords> mine_codes;
+   esimd::simd<bf16, kI8SubGroups> mine_scales_b;
+   esimd::simd<float, kGroupCols> own_q;
+@@ -66,6 +68,9 @@ inline esimd::simd<float, kGroupCols> i8_exchange_256(
+   const esimd::simd<uint32_t, kI8SubGroups / 2> mine_sw = mail::pack_bf16<kI8SubGroups>(mine_scales_b);
+   mail::mail_send<kI8CodeWords>(peer_slot, mine_codes, kPairMailEmpty, mail::kNanWord);
+   mail::mail_send<kI8SubGroups / 2>(peer_slot + kI8CodeWords, mine_sw, kPairMailEmpty, mail::kNanPairWord);
++  for (int i = 0; i < pre_n; ++i)  // the next matrix, 256 B at a time, into L2 only
++    esimd::prefetch<uint64_t, 32>(reinterpret_cast<const uint64_t *>(pre + static_cast<size_t>(i) * 256),
++                                  esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<8>});
+   esimd::simd<uint32_t, kI8CodeWords> got_codes =
+       mail::mail_take<kI8CodeWords>(slot, kPairMailEmpty, wait_cycles, error, mail::kNanWord, spin_backoff);
+   const esimd::simd<uint32_t, kI8SubGroups / 2> got_sw =
+@@ -162,7 +167,10 @@ sycl::event launch_fused(
+     bf16 *qat_rs,
+     int ng_pad,
+     const uint8_t *lane_own,
+-    const uint8_t *lane_peer) {
++    const uint8_t *lane_peer,
++    MusePreload next = {}) {
++  const int pre_n = static_cast<int>(next.bytes / 256 / (static_cast<size_t>(rows) * static_cast<size_t>(n / kGroupCols)));  // blocks per thread
++  const uint8_t *const pre_w = next.w;
+   constexpr bool kHasWire = (WIRE_MODE != 0 && WIRE_MODE != 4);
+   const int ng = n / kGroupCols;
+   uint32_t *const wire_inbox = (kHasWire && !QUAD) ? wire->inbox : nullptr;
+@@ -267,7 +275,8 @@ sycl::event launch_fused(
+             mine_f.template select<kChunk, 1>(ch * kChunk) = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
+           }
+           esimd::simd<float, kGroupCols> sum_f =
+-              i8_exchange_256(mine_f, wire_peer + at, wire_inbox + at, wait_cycles, wire_error, spin_backoff);
++              i8_exchange_256(mine_f, wire_peer + at, wire_inbox + at, wait_cycles, wire_error, spin_backoff,
++                              pre_w + (static_cast<size_t>(row) * static_cast<size_t>(ng) + static_cast<size_t>(g)) * static_cast<size_t>(pre_n) * 256, pre_n);
+ #pragma unroll
+           for (int ch = 0; ch < kChunksPerGroup; ++ch) {
+             const esimd::simd<bf16, kChunk> ob = esimd::simd<float, kChunk>(sum_f.template select<kChunk, 1>(ch * kChunk));
+@@ -448,18 +457,19 @@ sycl::event dispatch_out(
+     float *qat_sa,
+     bf16 *qat_rs,
+     int ng_pad,
++    MusePreload next = {},
+     const uint8_t *lane_own = nullptr,
+     const uint8_t *lane_peer = nullptr) {
+   const bool do_qat = (qat_aq != nullptr);
+   const bool write_xn = (xn_out != nullptr);
+   if (do_qat && !write_xn)
+     return launch_fused<WIRE_MODE, true, false, QUAD>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                                      xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer);
++                                                      xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, next);
+   if (do_qat && write_xn)
+     return launch_fused<WIRE_MODE, true, true, QUAD>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer);
++                                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, next);
+   return launch_fused<WIRE_MODE, false, true, QUAD>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer);
++                                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, lane_own, lane_peer, next);
+ }
+ 
+ }  // namespace
+@@ -481,7 +491,8 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
+     int8_t *qat_aq,
+     float *qat_sa,
+     bf16 *qat_rs,
+-    int ng_pad) {
++    int ng_pad,
++    MusePreload next) {
+   if (rows < 1 || n < kGroupCols || (n % kGroupCols) != 0 || (n / kGroupCols) > kMaxGroups)
+     throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: invalid rows=" + std::to_string(rows) + " n=" + std::to_string(n));
+   if (!part || !res || !post_gain || !pre_gain)
+@@ -498,26 +509,26 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
+         throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: incomplete WireQuad or shape mismatch");
+       if (wire->i8)
+         return dispatch_out<3, true>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
++                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, next);
+       if (wire->bf16)
+         return dispatch_out<2, true>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
++                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad, next);
+       return dispatch_out<1, true>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                   xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
++                                   xn_out, qat_aq, qat_sa, qat_rs, ng_pad, next);
+     }
+     if (!wire->inbox || !wire->peer_inbox || !wire->error || rows > wire->rows_max || n > wire->n_max)
+       throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: wire shape/buffer mismatch");
+     if (wire->i8)
+       return dispatch_out<3, false>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
++                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, next);
+     if (wire->bf16)
+       return dispatch_out<2, false>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
++                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, next);
+     return dispatch_out<1, false>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                  xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
++                                  xn_out, qat_aq, qat_sa, qat_rs, ng_pad, next);
+   }
+   return dispatch_out<0, false>(q, part, nullptr, 0, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
++                                xn_out, qat_aq, qat_sa, qat_rs, ng_pad, next);
+ }
+ 
+ 
+@@ -600,7 +611,7 @@ sycl::event muse_lane_post_norm_rmsnorm_qat(
+     throw std::invalid_argument("muse_lane_post_norm_rmsnorm_qat: invalid args");
+   if (!xn_out && !qat_aq) throw std::invalid_argument("muse_lane_post_norm_rmsnorm_qat: need xn_out or qat_aq");
+   return dispatch_out<4, false>(q, nullptr, nullptr, 0, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered, xn_out, qat_aq,
+-                                qat_sa, qat_rs, ng_pad, own, peer);
++                                qat_sa, qat_rs, ng_pad, {}, own, peer);
+ }
+ 
+ }  // namespace xenithium::kernels
+diff --git a/src/text/chat/parser_muse.cpp b/src/text/chat/parser_muse.cpp
+index b12616e..67b604d 100644
+--- a/src/text/chat/parser_muse.cpp
++++ b/src/text/chat/parser_muse.cpp
+@@ -142,6 +142,10 @@ class MuseParser final : public OutputParser {
+       if (v1 == string_view::npos) break;
+       pos = v1 + pend.size();
+     }
++    // The template teaches names of the form namespace.function, and the model now and then writes a plain tool that way, as "glob.glob"
++    // (3 of 439 calls). Only a doubled name of a tool the request has is read as that tool. (Added in 2026 by dzbodula, not upstream.)
++    if (tools_ && !known(name))
++      if (const size_t h = name.size() / 2; name.size() % 2 && name[h] == '.' && name.compare(0, h, name, h + 1) == 0 && known(name.substr(0, h))) name.resize(h);
+     if (!tools_ || !known(name)) {  // not a call this request can make: the reader sees what was written
+       first_ = true;
+       emit(Delta::content, raw, out);
+diff --git a/tests/test_chat_muse.cpp b/tests/test_chat_muse.cpp
+index 6fb676c..8006485 100644
+--- a/tests/test_chat_muse.cpp
++++ b/tests/test_chat_muse.cpp
+@@ -92,6 +92,14 @@ int main() {
+          {"one\n\ntwo", "A\n\nB", ""});
+   expect(*f, tools, with_tools, "a tool the request does not have is content", " to=rm_rf<|message|><atem:invoke name=\"rm_rf\"></atem:invoke>",
+          {"", "<atem:invoke name=\"rm_rf\"></atem:invoke>", ""});
++  const auto named = [](const std::string &n) {
++    return "<atem:function_calls>\n<atem:invoke name=\"" + n + "\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
++  };
++  for (const char *n : {"get_weather.get_weather", "fs.read.fs.read"})
++    expect(*f, tools, with_tools, std::string("a doubled tool name is the tool: ") + n, std::string(" to=") + n + "<|message|>" + named(n) + "<|eot|>",
++           {"", "", (n[0] == 'g' ? std::string("get_weather") : std::string("fs.read")) + R"(({"city": "Paris"}))"});
++  for (const char *n : {"other.get_weather", "get_weather.other", "rm_rf.rm_rf", "get_weatherget_weather", "."})
++    expect(*f, tools, with_tools, std::string("not a doubled tool name: ") + n, std::string(" to=") + n + "<|message|>" + named(n) + "<|eot|>", {"", named(n), ""});
+   expect(*f, tools, no_tools, "a call with no tools is content", " to=get_weather<|message|>" + call, {"", call, ""});
+   expect(*f, tools, choice_none, "tool_choice none drops the call",
+          " to=commentary<|message|>Checking.<|eom|><|start|>assistant to=get_weather<|message|>" + call, {"", "Checking.", ""});
+diff --git a/tools/muse-engine/main.cpp b/tools/muse-engine/main.cpp
+index 569d10b..e69c521 100644
+--- a/tools/muse-engine/main.cpp
++++ b/tools/muse-engine/main.cpp
+@@ -560,17 +560,25 @@ int main(int argc, char **argv) {
+         loader = std::make_unique<xenithium::l0::Loader>(xenithium::l0::Loader::open());
+         fab = std::make_unique<xenithium::Fabric>(*loader, xenithium::serve::cards_for(*loader, 1, 0, "muse", true, false), false);
+       }
+-      muse::MuseVisionEncoder enc(vision_cpu ? nullptr : fab.get(), vision_parity_dir, vision_cpu != 0, 16);
++      const char *vpack = std::getenv("MUSE_VISION_PACK");  // the weights, when they are not beside the golden files
++      muse::MuseVisionEncoder enc(vision_cpu ? nullptr : fab.get(), vpack ? std::string(vpack) : vision_parity_dir, vision_cpu != 0, 16);
+       const auto &vc = enc.config();
+       const auto pv = read_f32(vision_parity_dir + "/golden_pv.f32", static_cast<size_t>(n_patches) * vc.patch_dim());
+-      const auto ref = read_f32(vision_parity_dir + "/golden_out_bf16.f32", static_cast<size_t>(n_merged) * vc.text_hidden);
+       std::vector<uint16_t> out_bf16;
+       double enc_ms = 0.0;
+       enc.encode_patches(pv.data(), gh, gw, out_bf16, enc_ms);
+       // Warm run for stable latency measurement
+       double enc_ms2 = 0.0;
+-      enc.encode_patches(pv.data(), gh, gw, out_bf16, enc_ms2);
++      if (!std::getenv("MUSE_VISION_DUMP")) enc.encode_patches(pv.data(), gh, gw, out_bf16, enc_ms2);
+ 
++      if (const char *dump = std::getenv("MUSE_VISION_DUMP")) {  // write this run's output as the reference
++        std::vector<float> o(out_bf16.size());
++        for (size_t i = 0; i < o.size(); ++i) { const uint32_t u = static_cast<uint32_t>(out_bf16[i]) << 16; __builtin_memcpy(&o[i], &u, 4); }
++        std::FILE *df = std::fopen(dump, "wb");
++        if (!df || std::fwrite(o.data(), 4, o.size(), df) != o.size()) throw std::runtime_error("cannot write the dump");
++        std::fclose(df);
++      }
++      const auto ref = read_f32(vision_parity_dir + "/golden_out_bf16.f32", static_cast<size_t>(n_merged) * vc.text_hidden);
+       double dot = 0.0, na = 0.0, nb = 0.0, min_row_cos = 1.0;
+       const int H = vc.text_hidden;
+       for (int r = 0; r < n_merged; ++r) {

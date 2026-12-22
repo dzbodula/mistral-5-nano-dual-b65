@@ -25,29 +25,29 @@ but other prompts and drivers ([how they compare](docs/benchmarks.md#speed)).
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/ladder-dark.svg"><img src="docs/img/ladder-light.svg" alt="Writing speed after each group of changes"></picture>
 
-## Same prompt, two models
+## Same prompt, three models
 
-Mistral 5 Nano and Qwen4 35B, on the same two cards, each asked once for the same [three.js](https://threejs.org) scenes: one request, one HTML file, no
+Mistral 5 Nano, Qwen4 35B and Muse Glimmer 1.5, on the same two cards, each asked once for the same [three.js](https://threejs.org) scenes: one request, one HTML file, no
 repairs. These are the **first tries** (an answer that a token limit had cut short was asked for again). Click one to run it.
 
-| Mistral 5 Nano 95B, this engine | Qwen4 35B |
-|---|---|
-| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#v8/1"><img src="docs/img/scenes/v8-mistral-1.webp" width="400" alt="V8 engine by Mistral 5 Nano, first try"></a><br>V8 engine, 151 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#v8/1"><img src="docs/img/scenes/v8-qwen-1.webp" width="400" alt="V8 engine by Qwen4 35B, first try"></a><br>V8 engine, 116 s |
-| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#koi/1"><img src="docs/img/scenes/koi-mistral-1.webp" width="400" alt="Koi pond by Mistral 5 Nano, first try"></a><br>Koi pond, 228 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#koi/1"><img src="docs/img/scenes/koi-qwen-1.webp" width="400" alt="Koi pond by Qwen4 35B, first try"></a><br>Koi pond, 93 s |
-| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#marble/1"><img src="docs/img/scenes/marble-mistral-1.webp" width="400" alt="Marble run by Mistral 5 Nano, first try"></a><br>Marble run, 220 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#marble/1"><img src="docs/img/scenes/marble-qwen-1.webp" width="400" alt="Marble run by Qwen4 35B, first try"></a><br>Marble run, 124 s |
-| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#train/1"><img src="docs/img/scenes/train-mistral-1.webp" width="400" alt="Steam train by Mistral 5 Nano, first try"></a><br>Steam train, 397 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#train/1"><img src="docs/img/scenes/train-qwen-1.webp" width="400" alt="Steam train by Qwen4 35B, first try"></a><br>Steam train, 85 s |
+| Mistral 5 Nano 95B, this engine | Qwen4 35B | [Muse Glimmer 1.5 30B](docs/muse-glimmer.md) |
+|---|---|---|
+| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#v8/1"><img src="docs/img/scenes/v8-mistral-1.webp" width="270" alt="V8 engine by Mistral 5 Nano, first try"></a><br>V8 engine, 151 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#v8/1"><img src="docs/img/scenes/v8-qwen-1.webp" width="270" alt="V8 engine by Qwen4 35B, first try"></a><br>V8 engine, 116 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#v8/1"><img src="docs/img/scenes/v8-glimmer-1.webp" width="270" alt="V8 engine by Muse Glimmer 1.5, first try"></a><br>V8 engine, 166 s |
+| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#koi/1"><img src="docs/img/scenes/koi-mistral-1.webp" width="270" alt="Koi pond by Mistral 5 Nano, first try"></a><br>Koi pond, 228 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#koi/1"><img src="docs/img/scenes/koi-qwen-1.webp" width="270" alt="Koi pond by Qwen4 35B, first try"></a><br>Koi pond, 93 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#koi/1"><img src="docs/img/scenes/koi-glimmer-1.webp" width="270" alt="Koi pond by Muse Glimmer 1.5, first try"></a><br>Koi pond, 202 s |
+| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#marble/1"><img src="docs/img/scenes/marble-mistral-1.webp" width="270" alt="Marble run by Mistral 5 Nano, first try"></a><br>Marble run, 220 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#marble/1"><img src="docs/img/scenes/marble-qwen-1.webp" width="270" alt="Marble run by Qwen4 35B, first try"></a><br>Marble run, 124 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#marble/1"><img src="docs/img/scenes/marble-glimmer-1.webp" width="270" alt="Marble run by Muse Glimmer 1.5, first try"></a><br>Marble run, 294 s |
+| <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#train/1"><img src="docs/img/scenes/train-mistral-1.webp" width="270" alt="Steam train by Mistral 5 Nano, first try"></a><br>Steam train, 397 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#train/1"><img src="docs/img/scenes/train-qwen-1.webp" width="270" alt="Steam train by Qwen4 35B, first try"></a><br>Steam train, 85 s | <a href="https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/#train/1"><img src="docs/img/scenes/train-glimmer-1.webp" width="270" alt="Steam train by Muse Glimmer 1.5, first try"></a><br>Steam train, 210 s |
 
 [**All three tries of every scene, running side by side**](https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/)
 
-| Over three tries of these four scenes | Mistral 5 Nano 95B, this engine | Qwen4 35B |
-|---|---|---|
-| Pages that show a moving scene | **12 of 12** | 10 of 12 |
-| Average time for a page | 230 s | **131 s** |
-| Tokens for a page, thinking included | 57,400 | 33,400 |
-| Writing speed | 250 tokens/s | 255 tokens/s |
+| Over three tries of these four scenes | Mistral 5 Nano 95B, this engine | Qwen4 35B | Muse Glimmer 1.5 30B |
+|---|---|---|---|
+| Pages that show a moving scene | **12 of 12** | 10 of 12 | **12 of 12** |
+| Average time for a page | 230 s | **131 s** | 207 s |
+| Tokens for a page, thinking included | 57,400 | 33,400 | 37,500 |
+| Writing speed | 250 tokens/s | 255 tokens/s | 181 tokens/s |
 
-Both write equally fast here. Qwen writes a bit more than half as much to get there, so it is done in a bit more than half the time, and when its scenes work they can be the better ones; Mistral's all ran. Which
-look best is yours to judge: [how it was done](docs/benchmarks.md#threejs-scenes).
+Mistral and Qwen write equally fast here, and Glimmer is slower but needs a third fewer tokens than Mistral, so it is done a little sooner. Qwen is the quickest, but two of its pages show nothing.
+"Moving" is all that is counted: one koi pond by Qwen and one by Glimmer show no fish. Which look best is yours to judge: [how it was done](docs/benchmarks.md#threejs-scenes).
 
 ## Work that can be checked
 
@@ -55,9 +55,24 @@ Looks can't be marked right or wrong, so a second benchmark hands 22 coding jobs
 the cause in a log, write a patch tool, speed up a slow report without changing its output. Hidden checks then decide.
 
 At low effort, the quick setting, Mistral gets 19 of the 24 hard ones right in 16 minutes a round and Qwen 17 in 20 minutes, which is too close to call one the better
-coder. The everyday ones are a draw, with Qwen slightly quicker. Mistral never got a tool call wrong: 0 of 1,605 were malformed, against 25 of 1,008.
+coder. On the everyday ones, which Muse Glimmer 1.5 did too, all three
+take about the same time. Qwen gets 63 of 63 right, Mistral 62 and Glimmer 59: its misses are all the same job, where it merges the files correctly but saves the result in another folder than the check expects.
+Mistral and Glimmer never sent a malformed tool call (0 of 1,605 and 0 of 419); Qwen did in 25 of 1,008.
 
 Every job, round and caveat: [docs/benchmarks.md](docs/benchmarks.md#coding-jobs).
+
+## Muse Glimmer 1.5 on the same cards
+
+[Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) is a 30-billion-parameter model that also sees images. It runs on [B-Line](https://github.com/nxtlvlyt/b-line), another engine, with a
+patch, a small library and a start script from [glimmer/](glimmer):
+
+| Two Arc Pro B65, vision loaded | B-Line 1.4.5 | with the patch |
+|---|---|---|
+| Writing, median of 30 answers | 129.5 tokens/s | **159.2 tokens/s** |
+| Error of the image encoder | 0.62–1.80 % | **0.31–0.96 %** |
+
+Part of the gain should interest anyone who runs one model over two Arc cards: the driver stops compressing card memory as soon as a program sees both, which makes reading weights 7 to 27 % slower
+on these. [What was found, how to undo it, and when that is safe](docs/muse-glimmer.md).
 
 ## How it works, in short
 
@@ -125,6 +140,7 @@ a machine or an account where that is fine.
 
 - [NemoChonkXe2](https://github.com/wiesion/NemoChonkXe2) by Thomas Wieser is the engine underneath: loader, tokenizer, model math, server and scheduler.
 - [Xenithium](https://github.com/Niluthon/Xenithium) by Niluthon, and [B-Line](https://github.com/nxtlvlyt/b-line) by nxtlvltech, are where the mailbox protocol between the cards comes from.
+- [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) is by Meta Superintelligence Labs; B-Line runs it, and [glimmer/](glimmer) is a patch for B-Line.
 - The changes were written with AI coding assistants: mostly Claude Code, and an early version of the two-card mode with Google Antigravity.
 
-Apache License 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE). Not affiliated with Mistral AI or Intel. Model weights are not included.
+Apache License 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE). Not affiliated with Mistral AI, Meta or Intel. Model weights are not included.

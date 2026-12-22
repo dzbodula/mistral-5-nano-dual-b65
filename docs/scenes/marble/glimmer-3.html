@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #e9e1cf; }
+canvas { display: block; }
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+const UP = new THREE.Vector3(0, 1, 0);
+const marbleRadius = 0.14;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xe9e1cf);
+scene.fog = new THREE.Fog(0xe9e1cf, 28, 55);
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(11.8, 6.4, 0);
+
+const hemi = new THREE.HemisphereLight(0xfff6e5, 0x9a8a75, 0.95);
+scene.add(hemi);
+
+const sun = new THREE.DirectionalLight(0xffffff, 2.4);
+sun.position.set(9, 15, 7);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -11;
+sun.shadow.camera.right = 11;
+sun.shadow.camera.top = 11;
+sun.shadow.camera.bottom = -11;
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 35;
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+sun.target.position.set(0, 2, 0);
+scene.add(sun.target);
+
+const fill = new THREE.DirectionalLight(0xdde8ff, 0.5);
+fill.position.set(-6, 8, -6);
+scene.add(fill);
+
+function makeWoodTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#c29463';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 110; i++) {
+    const y = Math.random() * 256;
+    const phase = Math.random() * Math.PI * 2;
+    const amp = 1 + Math.random() * 2.5;
+    ctx.strokeStyle = Math.random() < 0.55
+      ? `rgba(105,68,35,${0.08 + Math.random() * 0.14})`
+      : `rgba(255,224,175,${0.08 + Math.random() * 0.12})`;
+    ctx.lineWidth = 0.8 + Math.random() * 2.4;
+    ctx.beginPath();
+    for (let x = 0; x <= 256; x += 16) {
+      const yy = y + Math.sin(x * 0.04 + phase) * amp;
+      if (x === 0) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
+    }
+    ctx.stroke();
+  }
+  for (let i = 0; i < 5; i++) {
+    const x = Math.random() * 256, y = Math.random() * 256;
+    ctx.strokeStyle = 'rgba(95,60,30,0.25)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.ellipse(x, y, 6 + Math.random() * 8, 3 + Math.random() * 4, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  return tex;
+}
+
+const woodTex = makeWoodTexture();
+const woodLight = new THREE.MeshStandardMaterial({ map: woodTex, color: 0xffffff, roughness: 0.8 });
+const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, color: 0xe6d3b8, roughness: 0.82 });
+const woodDark = new THREE.MeshStandardMaterial({ map: woodTex, color: 0xa89072, roughness: 0.85 });
+const metalMat = new THREE.MeshStandardMaterial({ color: 0xc8c8d0, metalness: 0.9, roughness: 0.3 });
+
+function addBox(w, h, d, x, y, z, mat) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  return mesh;
+}
+
+const floor = new THREE.Mesh(
+  new THREE.PlaneGeometry(60, 60),
+  new THREE.MeshStandardMaterial({ color: 0xd9d0bd, roughness: 1 })
+);
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+scene.add(floor);
+
+addBox(11.5, 0.3, 7.6, 0, 0.15, 0, woodDark);
+addBox(11.7, 0.08, 7.8, 0, 0.3, 0, woodLight);
+
+const crate1 = addBox(0.6, 0.6, 0.6, 5.15, 0.6, 3.0, woodMat);
+const crate2 = addBox(0.45, 0.45, 0.45, 5.05, 1.12, 3.1, woodLight);
+crate2.rotation.y = 0.4;
+addBox(0.6, 0.6, 0.6, -5.15, 0.6, -3.0, woodDark);
+
+/* Track path: zigzag then spiral */
+const zigPointsDef = [
+  new THREE.Vector3(-2.6, 5.55, -1.4),
+  new THREE.Vector3(4.1, 4.95, 1.0),
+  new THREE.Vector3(-4.1, 4.35, 1.0),
+  new THREE.Vector3(4.1, 3.75, 1.0),
+  new THREE.Vector3(-2.6, 3.15, 0.6)
+];
+const zigCurve = new THREE.CatmullRomCurve3(zigPointsDef, false, 'centripetal');
+
+const zigSamples = 800;
+const zigPoints = [];
+for (let i = 0; i <= zigSamples; i++) {
+  zigPoints.push(zigCurve.getPointAt(i / zigSamples));
+}
+
+const theta0 = Math.PI / 2;
+const thetaEnd = 5.96 + 4 * Math.PI;
+const spiralCenter = new THREE.Vector3(-2.6, 0, -1.4);
+
+function spiralPoint(theta) {
+  const progress = (theta - theta0) / (thetaEnd - theta0);
+  const y = THREE.MathUtils.lerp(3.15, 1.15, progress);
+  const off = theta - theta0;
+  let r;
+  if (off <= 4 * Math.PI) {
+    r = 2.0;
+  } else {
+    const p = (off - 4 * Math.PI) / (thetaEnd - theta0 - 4 * Math.PI);
+    const smooth = 0.5 - 0.5 * Math.cos(Math.PI * THREE.MathUtils.clamp(p, 0, 1));
+    r = 2.0 + (0.63 - 2.0) * smooth;
+  }
+  return new THREE.Vector3(
+    spiralCenter.x + r * Math.cos(theta),
+    y,
+    spiralCenter.z + r * Math.sin(theta)
+  );
+}
+
+const spiralSamples = 1000;
+const spiralPoints = [];
+for (let i = 0; i <= spiralSamples; i++) {
+  spiralPoints.push(spiralPoint(theta0 + (thetaEnd - theta0) * (i / spiralSamples)));
+}
+
+const allPoints = [...zigPoints, ...spiralPoints.slice(1)];
+const cumLengths = [0];
+for (let i = 1; i < allPoints.length; i++) {
+  cumLengths.push(cumLengths[i - 1] + allPoints[i].distanceTo(allPoints[i - 1]));
+}
+const totalLength = cumLengths[cumLengths.length - 1];
+const L1 = cumLengths[zigPoints.length - 1];
+
+function pointAt(s) {
+  if (s <= 0) return allPoints[0].clone();
+  if (s >= totalLength) return allPoints[allPoints.length - 1].clone();
+  let lo = 0, hi = cumLengths.length - 1;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (cumLengths[mid] <= s) lo = mid; else hi = mid - 1;
+  }
+  const segLen = cumLengths[lo + 1] - cumLengths[lo];
+  const t = segLen > 0 ? (s - cumLengths[lo]) / segLen : 0;
+  return new THREE.Vector3().lerpVectors(allPoints[lo], allPoints[lo + 1], t);
+}
+
+function tangentAt(s) {
+  const d = 0.12;
+  const p1 = pointAt(Math.max(0, s - d));
+  const p2 = pointAt(Math.min(totalLength, s + d));
+  const t = new THREE.Vector3().subVectors(p2, p1);
+  if (t.lengthSq() < 1e-8) return UP.clone();
+  return t.normalize();
+}
+
+function getFrame(s) {
+  const tangent = tangentAt(s);
+  let lateral = new THREE.Vector3().crossVectors(tangent, UP);
+  if (lateral.lengthSq() < 1e-6) lateral.set(1, 0, 0); else lateral.normalize();
+  const normal = new THREE.Vector3().crossVectors(lateral, tangent).normalize();
+  return { tangent, lateral, normal };
+}
+
+/* Rails: bottom board and two side rails, instanced along the whole track */
+const step = 0.16;
+const segCount = Math.ceil(totalLength / step);
+const bottomMesh = new THREE.InstancedMesh(
+  new THREE.BoxGeometry(step * 1.06, 0.09, 0.34), woodLight, segCount
+);
+const railMesh = new THREE.InstancedMesh(
+  new THREE.BoxGeometry(step * 1.06, 0.20, 0.07), woodMat, segCount * 2
+);
+bottomMesh.castShadow = bottomMesh.receiveShadow = true;
+railMesh.castShadow = railMesh.receiveShadow = true;
+const m4 = new THREE.Matrix4();
+for (let i = 0; i < segCount; i++) {
+  const s0 = i * step;
+  const s1 = Math.min(s0 + step, totalLength);
+  const sc = (s0 + s1) / 2;
+  const p = pointAt(sc);
+  const fr = getFrame(sc);
+  m4.makeBasis(fr.tangent, fr.normal, fr.lateral);
+  const bp = p.clone().addScaledVector(fr.normal, -0.185);
+  m4.setPosition(bp);
+  bottomMesh.setMatrixAt(i, m4);
+  for (let k = 0; k < 2; k++) {
+    const rp = p.clone()
+      .addScaledVector(fr.lateral, k === 0 ? -0.19 : 0.19)
+      .addScaledVector(fr.normal, -0.04);
+    m4.setPosition(rp);
+    railMesh.setMatrixAt(i * 2 + k, m4);
+  }
+}
+bottomMesh.instanceMatrix.needsUpdate = true;
+railMesh.instanceMatrix.needsUpdate = true;
+scene.add(bottomMesh);
+scene.add(railMesh);
+
+/* Supports offset sideways from the track so they clear lower levels */
+const supportData = [];
+for (let s = 1.0; s < totalLength; s += 2.3) {
+  const p = pointAt(s);
+  if (p.y < 0.9) continue;
+  const fr = getFrame(s);
+  const sign = s > L1 ? -1 : 1;
+  const topY = p.y - 0.22;
+  const height = topY - 0.3;
+  if (height < 0.5) continue;
+  supportData.push({
+    x: p.x + fr.lateral.x * sign * 0.38,
+    z: p.z + fr.lateral.z * sign * 0.38,
+    height
+  });
+}
+const supportMesh = new THREE.InstancedMesh(
+  new THREE.BoxGeometry(0.14, 1, 0.14), woodMat, supportData.length
+);
+supportMesh.castShadow = supportMesh.receiveShadow = true;
+const dummy = new THREE.Object3D();
+supportData.forEach((d, i) => {
+  dummy.position.set(d.x, 0.3 + d.height / 2, d.z);
+  dummy.scale.set(1, d.height, 1);
+  dummy.rotation.set(0, 0, 0);
+  dummy.updateMatrix();
+  supportMesh.setMatrixAt(i, dummy.matrix);
+});
+supportMesh.instanceMatrix.needsUpdate = true;
+scene.add(supportMesh);
+
+/* Lift tower above the spiral centre */
+for (const dx of [-0.28, 0.28]) {
+  for (const dz of [-0.28, 0.28]) {
+    addBox(0.11, 5.7, 0.11, -2.6 + dx, 3.15, -1.4 + dz, woodMat);
+  }
+}
+for (const dz of [-0.28, 0.28]) {
+  addBox(0.68, 0.12, 0.12, -2.6, 5.92, -1.4 + dz, woodDark);
+  addBox(0.68, 0.10, 0.10, -2.6, 3.3, -1.4 + dz, woodMat);
+  addBox(0.68, 0.10, 0.10, -2.6, 0.55, -1.4 + dz, woodMat);
+}
+for (const dx of [-0.28, 0.28]) {
+  addBox(0.12, 0.12, 0.68, -2.6 + dx, 5.92, -1.4, woodDark);
+  addBox(0.10, 0.10, 0.68, -2.6 + dx, 3.3, -1.4, woodMat);
+  addBox(0.10, 0.10, 0.68, -2.6 + dx, 0.55, -1.4, woodMat);
+}
+for (const dz of [-0.28, 0.28]) {
+  const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 5.0, 16), metalMat);
+  rod.position.set(-2.6, 3.0, -1.4 + dz);
+  rod.castShadow = true;
+  scene.add(rod);
+}
+
+/* Lift carriage */
+const carriage = new THREE.Group();
+carriage.position.set(-2.6, 1.6, -1.4);
+scene.add(carriage);
+function carriageBox(w, h, d, x, y, z, mat) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  carriage.add(mesh);
+  return mesh;
+}
+carriageBox(0.48, 0.08, 0.48, 0, -0.04, 0, woodDark);
+carriageBox(0.48, 0.14, 0.05, 0, 0.04, 0.215, woodMat);
+carriageBox(0.48, 0.18, 0.05, 0, 0.06, -0.215, woodMat);
+carriageBox(0.05, 0.14, 0.48, 0.215, 0.04, 0, woodMat);
+carriageBox(0.05, 0.14, 0.48, -0.215, 0.04, 0, woodMat);
+
+/* Holding plank and landing ring at the bottom of the spiral */
+addBox(2.0, 0.10, 0.50, -1.25, 0.42, -1.60, woodDark);
+addBox(2.0, 0.12, 0.06, -1.25, 0.53, -1.38, woodMat);
+addBox(2.0, 0.12, 0.06, -1.25, 0.53, -1.82, woodMat);
+addBox(0.06, 0.14, 0.50, -2.28, 0.53, -1.60, woodMat);
+const ring = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.03, 12, 32), woodDark);
+ring.rotation.x = Math.PI / 2;
+ring.position.set(-2.03, 0.49, -1.60);
+ring.castShadow = true;
+ring.receiveShadow = true;
+scene.add(ring);
+
+/* Marbles */
+function createMarble(color) {
+  const group = new THREE.Group();
+  const sphere = new THREE.Mesh(
+    new THREE.SphereGeometry(marbleRadius, 32, 24),
+    new THREE.MeshPhysicalMaterial({ color, roughness: 0.12, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.1 })
+  );
+  sphere.castShadow = true;
+  group.add(sphere);
+  const dot = new THREE.Mesh(
+    new THREE.SphereGeometry(0.045, 16, 12),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 })
+  );
+  dot.position.set(0.115, 0.045, 0.02);
+  group.add(dot);
+  const band = new THREE.Mesh(
+    new THREE.TorusGeometry(0.135, 0.012, 10, 40),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 })
+  );
+  group.add(band);
+  scene.add(group);
+  return {
+    mesh: group, state: 'run', s: 0, v: 1.4, vy: 0,
+    boardStart: new THREE.Vector3(), boardElapsed: 0
+  };
+}
+
+const liftBottom = 0.47;
+const liftTop = 5.41;
+let carriageY = 1.6;
+let liftState = 'goingUp';
+let liftTimer = 0;
+let liftMarble = null;
+const queue = [];
+const marbles = [];
+
+const colors = [0xe63946, 0x1d7ed6, 0xf2c230, 0x2da44e, 0x8e44ad, 0xf2762e, 0x17a2b8];
+const startS = [3, 16, 31, 46, 58];
+startS.forEach((s, i) => {
+  const m = createMarble(colors[i]);
+  m.state = 'run';
+  m.s = s;
+  m.v = 1.4 + (i % 3) * 0.35;
+  m.mesh.position.copy(pointAt(s));
+  marbles.push(m);
+});
+const lifted = createMarble(colors[5]);
+lifted.state = 'onLift';
+lifted.mesh.position.set(-2.6, carriageY + marbleRadius, -1.4);
+marbles.push(lifted);
+liftMarble = lifted;
+const waiting0 = createMarble(colors[6]);
+waiting0.state = 'waiting';
+waiting0.mesh.position.set(-2.03, 0.61, -1.60);
+marbles.push(waiting0);
+queue.push(waiting0);
+
+function updateLift(dt) {
+  if (liftState === 'idleDown') {
+    if (queue.length > 0) {
+      const marble = queue.shift();
+      marble.state = 'boarding';
+      marble.boardStart.copy(marble.mesh.position);
+      marble.boardElapsed = 0;
+      liftState = 'boarding';
+    }
+  } else if (liftState === 'boarding') {
+    const marble = marbles.find(m => m.state === 'boarding');
+    if (!marble) {
+      liftState = 'idleDown';
+    } else {
+      marble.boardElapsed += dt;
+      const p = Math.min(1, marble.boardElapsed / 0.35);
+      const e = p * p * (3 - 2 * p);
+      const target = new THREE.Vector3(-2.6, carriageY + marbleRadius, -1.4);
+      marble.mesh.position.lerpVectors(marble.boardStart, target, e);
+      if (p >= 1) {
+        marble.state = 'onLift';
+        liftMarble = marble;
+        liftState = 'goingUp';
+      }
+    }
+  } else if (liftState === 'goingUp') {
+    carriageY += 1.55 * dt;
+    if (carriageY >= liftTop) {
+      carriageY = liftTop;
+      liftState = 'pauseTop';
+      liftTimer = 0.45;
+    }
+  } else if (liftState === 'pauseTop') {
+    liftTimer -= dt;
+    if (liftTimer <= 0) {
+      if (liftMarble) {
+        liftMarble.state = 'run';
+        liftMarble.s = 0;
+        liftMarble.v = 1.6;
+        liftMarble = null;
+      }
+      liftState = 'goingDown';
+    }
+  } else if (liftState === 'goingDown') {
+    carriageY -= 1.9 * dt;
+    if (carriageY <= liftBottom) {
+      carriageY = liftBottom;
+      liftState = 'pauseBottom';
+      liftTimer = 0.3;
+    }
+  } else if (liftState === 'pauseBottom') {
+    liftTimer -= dt;
+    if (liftTimer <= 0) liftState = 'idleDown';
+  }
+  carriage.position.y = carriageY;
+  if (liftMarble && liftMarble.state === 'onLift') {
+    liftMarble.mesh.position.set(-2.6, carriageY + marbleRadius, -1.4);
+  }
+}
+
+function updateRunPhysics(dt) {
+  const sub = Math.max(1, Math.ceil(dt / 0.01));
+  const h = dt / sub;
+  for (let k = 0; k < sub; k++) {
+    for (const marble of marbles) {
+      if (marble.state !== 'run') continue;
+      const tangent = tangentAt(marble.s);
+      const a = -9.8 * tangent.y - 0.38 * marble.v - 0.10;
+      marble.v += a * h;
+      marble.v = THREE.MathUtils.clamp(marble.v, 0.45, 4.8);
+      marble.s += marble.v * h;
+      if (marble.s >= totalLength) {
+        marble.s = totalLength;
+        marble.state = 'drop';
+        marble.vy = 0;
+        marble.mesh.position.copy(allPoints[allPoints.length - 1]);
+      }
+    }
+  }
+  const runners = marbles.filter(m => m.state === 'run').sort((a, b) => b.s - a.s);
+  for (let i = 1; i < runners.length; i++) {
+    const ahead = runners[i - 1];
+    const m = runners[i];
+    if (ahead.s - m.s < 0.38) {
+      m.s = ahead.s - 0.38;
+      if (m.v > ahead.v) m.v = ahead.v;
+    }
+  }
+  for (const m of runners) {
+    m.mesh.position.copy(pointAt(m.s));
+    const fr = getFrame(m.s);
+    const axis = new THREE.Vector3().crossVectors(fr.normal, fr.tangent).normalize();
+    const dq = new THREE.Quaternion().setFromAxisAngle(axis, m.v * dt / marbleRadius);
+    m.mesh.quaternion.premultiply(dq);
+  }
+}
+
+function updateDropWaiting(dt) {
+  for (const marble of marbles) {
+    if (marble.state === 'drop') {
+      marble.vy -= 9.8 * dt;
+      marble.mesh.position.y += marble.vy * dt;
+      if (marble.mesh.position.y <= 0.61) {
+        marble.mesh.position.y = 0.61;
+        marble.state = 'waiting';
+        queue.push(marble);
+      }
+    } else if (marble.state === 'waiting') {
+      const idx = queue.indexOf(marble);
+      if (idx >= 0) {
+        const target = new THREE.Vector3(-2.03 + idx * 0.38, 0.61, -1.60);
+        const delta = target.clone().sub(marble.mesh.position);
+        const dist = delta.length();
+        if (dist > 0.001) {
+          marble.mesh.position.addScaledVector(delta.normalize(), Math.min(dist, 2.2 * dt));
+        }
+      }
+    }
+  }
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const elapsed = clock.elapsedTime;
+  const ang = elapsed * 0.07;
+  camera.position.set(
+    Math.cos(ang) * 11.8,
+    6.4 + Math.sin(elapsed * 0.13) * 0.35,
+    Math.sin(ang) * 11.8
+  );
+  camera.lookAt(0, 2.2, 0);
+  updateLift(dt);
+  updateRunPhysics(dt);
+  updateDropWaiting(dt);
+  renderer.render(scene, camera);
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

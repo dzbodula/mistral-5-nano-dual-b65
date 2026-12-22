@@ -34,3 +34,15 @@
 {"model": "qwen", "scene": "lighthouse", "round": 3, "seconds": 58.3, "first_s": 0.06, "tokens": 15743, "finish": "stop", "page_bytes": 14976, "lines": 451}
 {"model": "qwen", "scene": "city", "round": 3, "seconds": 26.1, "first_s": 0.05, "tokens": 7568, "finish": "stop", "page_bytes": 11323, "lines": 350}
 {"model": "qwen", "scene": "train", "round": 3, "seconds": 94.7, "first_s": 0.05, "tokens": 24649, "finish": "stop", "page_bytes": 19500, "lines": 541}
+{"model": "glimmer", "scene": "v8", "round": 1, "seconds": 165.5, "first_s": 0.22, "tokens": 30149, "finish": "stop", "page_bytes": 14532, "lines": 345}
+{"model": "glimmer", "scene": "koi", "round": 1, "seconds": 202.4, "first_s": 0.21, "tokens": 35979, "finish": "stop", "page_bytes": 24525, "lines": 683}
+{"model": "glimmer", "scene": "marble", "round": 1, "seconds": 293.9, "first_s": 0.19, "tokens": 50080, "finish": "stop", "page_bytes": 15059, "lines": 379}
+{"model": "glimmer", "scene": "train", "round": 1, "seconds": 210.4, "first_s": 0.18, "tokens": 39592, "finish": "stop", "page_bytes": 25623, "lines": 679}
+{"model": "glimmer", "scene": "v8", "round": 2, "seconds": 185.6, "first_s": 0.21, "tokens": 33568, "finish": "stop", "page_bytes": 16919, "lines": 455}
+{"model": "glimmer", "scene": "koi", "round": 2, "seconds": 183.6, "first_s": 0.21, "tokens": 35284, "finish": "stop", "page_bytes": 27336, "lines": 774}
+{"model": "glimmer", "scene": "marble", "round": 2, "seconds": 216.9, "first_s": 0.19, "tokens": 39143, "finish": "stop", "page_bytes": 15550, "lines": 421}
+{"model": "glimmer", "scene": "train", "round": 2, "seconds": 227.6, "first_s": 0.19, "tokens": 40878, "finish": "stop", "page_bytes": 27190, "lines": 648}
+{"model": "glimmer", "scene": "v8", "round": 3, "seconds": 205.5, "first_s": 0.21, "tokens": 37869, "finish": "stop", "page_bytes": 15738, "lines": 403}
+{"model": "glimmer", "scene": "koi", "round": 3, "seconds": 166.5, "first_s": 0.21, "tokens": 30112, "finish": "stop", "page_bytes": 23603, "lines": 643}
+{"model": "glimmer", "scene": "marble", "round": 3, "seconds": 214.5, "first_s": 0.19, "tokens": 36937, "finish": "stop", "page_bytes": 17416, "lines": 531}
+{"model": "glimmer", "scene": "train", "round": 3, "seconds": 216.3, "first_s": 0.19, "tokens": 40735, "finish": "stop", "page_bytes": 25659, "lines": 670}

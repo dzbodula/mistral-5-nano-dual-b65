@@ -1,4 +1,5 @@
 {
   "mistral": {},
-  "qwen": {"thinking_token_budget": -1}
+  "qwen": {"thinking_token_budget": -1},
+  "glimmer": {"thinking_token_budget": -1}
 }

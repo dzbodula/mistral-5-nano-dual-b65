@@ -1,35 +1,36 @@
 # Benchmarks
 
 Everything here was measured on one machine on 21–22 December 2026: two Intel Arc Pro B65 (20 Xe2 cores, 32 GB, 608 GB/s each), AMD Ryzen 9 9950X, 32 GB of
-DDR5-6000, Ubuntu 26.04 with kernel 7.0, compute runtime 26.44, Level Zero loader 1.34, oneAPI 2026.2. The build is the one in this repository. The raw results are in
+DDR5-6000, Ubuntu 26.04 with kernel 7.0, compute runtime 26.44, Level Zero loader 1.34, oneAPI 2026.2. The build is the one in this repository; Muse Glimmer 1.5 ran on B-Line with the patch in
+[glimmer/](../glimmer), and has [its own page](muse-glimmer.md). The raw results are in
 [bench/results](../bench/results).
 
 ## three.js scenes
 
-**What is asked.** One request per scene, the same words for both models: [prompts.json](../bench/scenes/prompts.json). The answer is one HTML file that loads three.js and
+**What is asked.** One request per scene, the same words for every model: [prompts.json](../bench/scenes/prompts.json). The answer is one HTML file that loads three.js and
 nothing else. There is no system prompt, no example, no second message and no repair; what the model wrote is what runs. Each scene is asked for three times. The
 [viewer](https://dzbodula.github.io/mistral-5-nano-dual-b65/scenes/) runs the pages side by side, and their source is in [docs/scenes](scenes).
 
 **Four of six scenes are shown.** Six were fixed and committed before the first run. Two were taken out of the front page, the viewer and the numbers below after the results were
-in: a lighthouse in a storm, because Qwen's first try at it crashed, and a neon city, because neither model's first try showed much. Mistral's other lighthouses and cities all ran, and so
-did Qwen's. The times and tokens of all 36 answers are in [bench/results/scenes.jsonl](../bench/results/scenes.jsonl).
+in, and Glimmer was not asked for them: a lighthouse in a storm, because Qwen's first try at it crashed, and a neon city, because neither model's first try showed much. Mistral's other lighthouses and cities all ran, and so
+did Qwen's. The times and tokens of all 36 answers, and of Glimmer's 12, are in [bench/results/scenes.jsonl](../bench/results/scenes.jsonl).
 
-**Settings.** Each server's own defaults, which means high effort for Mistral and `xhigh` for Qwen, and one request at a time.
+**Settings.** Each server's own defaults, which means high effort for Mistral and `xhigh` for Qwen and Glimmer, and one request at a time. Glimmer had its vision part loaded, as always.
 
 **Two limits got in the way and were removed.** The first stop for endless answers was 60,000 tokens. It cut three of Mistral's first six answers in the middle of their planning, so it was
 raised to 120,000 for both. B-Line, Qwen's server, ends any thinking after 8,192 tokens by default, and that cut five of Qwen's first six answers, so the requests now lift
-it ([settings.json](../bench/scenes/settings.json)). The eight cut answers were asked for again, and every answer that had ended by itself was kept. No answer has reached a limit since.
+it, for Glimmer too ([settings.json](../bench/scenes/settings.json)). The eight cut answers were asked for again, and every answer that had ended by itself was kept. No answer has reached a limit since.
 
-| | Mistral 5 Nano | Qwen4 35B |
-|---|---|---|
-| V8 engine: time and tokens of each try | 151 s, 39k; 211 s, 53k; 166 s, 41k | 116 s, 30k; 132 s, 33k (nothing shown); 62 s, 15k |
-| Koi pond: time and tokens of each try | 228 s, 60k; 199 s, 51k; 254 s, 61k | 93 s, 23k; 106 s, 26k; 78 s, 20k |
-| Marble run: time and tokens of each try | 220 s, 52k; 175 s, 45k; 221 s, 55k | 124 s, 30k; 130 s, 33k; 433 s, 114k |
-| Steam train: time and tokens of each try | 397 s, 97k; 261 s, 67k; 271 s, 68k | 85 s, 21k; 119 s, 30k (nothing shown); 95 s, 25k |
+| | Mistral 5 Nano | Qwen4 35B | Muse Glimmer 1.5 |
+|---|---|---|---|
+| V8 engine: time and tokens of each try | 151 s, 39k; 211 s, 53k; 166 s, 41k | 116 s, 30k; 132 s, 33k (nothing shown); 62 s, 15k | 166 s, 30k; 186 s, 34k; 206 s, 38k |
+| Koi pond: time and tokens of each try | 228 s, 60k; 199 s, 51k; 254 s, 61k | 93 s, 23k; 106 s, 26k (no fish); 78 s, 20k | 202 s, 36k; 184 s, 35k; 166 s, 30k (no fish) |
+| Marble run: time and tokens of each try | 220 s, 52k; 175 s, 45k; 221 s, 55k | 124 s, 30k; 130 s, 33k; 433 s, 114k | 294 s, 50k; 217 s, 39k; 214 s, 37k |
+| Steam train: time and tokens of each try | 397 s, 97k; 261 s, 67k; 271 s, 68k | 85 s, 21k; 119 s, 30k (nothing shown); 95 s, 25k | 210 s, 40k; 228 s, 41k; 216 s, 41k |
 
 **The two pages that show nothing** are both Qwen's: the second engine uses one name for a cylinder's firing angle and for its lamp, which turns all the light into invalid numbers, and
 the second train reads a colour from something undefined. "Shows a moving scene" is the only thing counted. It says nothing about how good a scene is or whether it has everything that
-was asked for: Qwen's second pond, for one, shows no fish.
+was asked for. Two ponds show no fish: Qwen's second, and Glimmer's third, where the lawn is one sheet that also covers the pond, so the fish swim under the grass.
 
 **How they were filmed.** `record.mjs` opens each page in Chrome, first in real time (errors, frames per second), then on a clock that it moves on by itself, so a heavy page is filmed as
 smoothly as a light one.
@@ -42,8 +43,8 @@ Then checks that the model never saw score the result. A job counts as right onl
 did. Each check was proven beforehand: it refuses the untouched project and accepts a reference answer (`selftest.py`).
 
 **Who competes.** Mistral 5 Nano (95B, this engine) and Qwen4 35B-A3B on the same two cards. The Qwen is a community fine-tune of the 35B model in 8 bits
-(`qwen4-35b-a3b-uncensored-w8`) on the [B-Line](https://github.com/nxtlvlyt/b-line) engine, which writes much faster: it is the model this workstation used before. Both run at low
-reasoning effort with a 131,072-token context, with the same harness, jobs, limits and extra instruction.
+(`qwen4-35b-a3b-uncensored-w8`) on the [B-Line](https://github.com/nxtlvlyt/b-line) engine, which writes much faster: it is the model this workstation used before. Muse Glimmer 1.5 30B came later, on B-Line with the patch in [glimmer/](../glimmer), and did the everyday
+jobs only. All run at low reasoning effort with a 131,072-token context, with the same harness, jobs, limits and extra instruction.
 
 **The jobs.** Each request is a paragraph to a page of plain English; the full texts are in `bench/agent/jobs_*.py`.
 
@@ -62,10 +63,13 @@ reasoning effort with a 131,072-token context, with the same harness, jobs, limi
 |---|---|---|---|---|---|
 | Everyday, set A (7 jobs) | Mistral 5 Nano, note | **20 of 21** | 95.2% | **99** (94, 105, 97) | 0 of 215 |
 | Everyday, set A (7 jobs) | Qwen4 35B, note | **21 of 21** | 100.0% | **88** (81, 105, 78) | 6 of 167 |
+| Everyday, set A (7 jobs) | Muse Glimmer 1.5, note | **21 of 21** | 100.0% | **80** (81, 78, 80) | 0 of 135 |
 | Everyday, set B (7 jobs) | Mistral 5 Nano, note | **21 of 21** | 100.0% | **43** (40, 45, 45) | 0 of 196 |
 | Everyday, set B (7 jobs) | Qwen4 35B, note | **21 of 21** | 100.0% | **41** (41, 48, 36) | 3 of 137 |
+| Everyday, set B (7 jobs) | Muse Glimmer 1.5, note | **19 of 21** | 90.5% | **44** (42, 46, 44) | 0 of 132 |
 | Everyday, set B (7 jobs) | Mistral 5 Nano | **21 of 21** | 100.0% | **51** (51, 47, 55) | 0 of 251 |
 | Everyday, set B (7 jobs) | Qwen4 35B | **21 of 21** | 100.0% | **42** (43, 37, 44) | 6 of 136 |
+| Everyday, set B (7 jobs) | Muse Glimmer 1.5 | **19 of 21** | 90.5% | **43** (42, 46, 41) | 0 of 152 |
 | Hard (8 jobs) | Mistral 5 Nano, note | **19 of 24** | 98.8% | **966** (1028, 932, 938) | 0 of 943 |
 | Hard (8 jobs) | Qwen4 35B, note | **17 of 24** | 94.8% | **1226** (1291, 1099, 1288) | 10 of 568 |
 
@@ -73,27 +77,27 @@ reasoning effort with a 131,072-token context, with the same harness, jobs, limi
 
 **Everyday, set A**: seconds per job, average over the rounds (share of the checks passed when below 100%)
 
-| Job | Mistral, note | Qwen, note |
-|---|---|---|
-| bugfix | 11 | 15 |
-| feature | 15 | 8 |
-| rename | 8 | 5 |
-| logs | 10 | 9 |
-| scratch | 24 (67%) | 29 |
-| helpers | 13 | 9 |
-| big | 16 | 13 |
+| Job | Mistral, note | Qwen, note | Glimmer, note |
+|---|---|---|---|
+| bugfix | 11 | 15 | 11 |
+| feature | 15 | 8 | 7 |
+| rename | 8 | 5 | 5 |
+| logs | 10 | 9 | 6 |
+| scratch | 24 (67%) | 29 | 13 |
+| helpers | 13 | 9 | 10 |
+| big | 16 | 13 | 28 |
 
 **Everyday, set B**: seconds per job, average over the rounds (share of the checks passed when below 100%)
 
-| Job | Mistral | Mistral, note | Qwen | Qwen, note |
-|---|---|---|---|---|
-| dates | 8 | 6 | 7 | 6 |
-| flags | 7 | 7 | 5 | 5 |
-| ports | 8 | 7 | 7 | 8 |
-| merge | 5 | 5 | 4 | 3 |
-| readme | 3 | 3 | 3 | 3 |
-| dead | 9 | 6 | 8 | 10 |
-| move | 11 | 8 | 6 | 5 |
+| Job | Mistral | Mistral, note | Qwen | Qwen, note | Glimmer | Glimmer, note |
+|---|---|---|---|---|---|---|
+| dates | 8 | 6 | 7 | 6 | 8 | 9 |
+| flags | 7 | 7 | 5 | 5 | 7 | 6 |
+| ports | 8 | 7 | 7 | 8 | 6 | 7 |
+| merge | 5 | 5 | 4 | 3 | 5 (33%) | 4 (33%) |
+| readme | 3 | 3 | 3 | 3 | 4 | 4 |
+| dead | 9 | 6 | 8 | 10 | 6 | 7 |
+| move | 11 | 8 | 6 | 5 | 7 | 7 |
 
 **Hard**: seconds per job, average over the rounds (share of the checks passed when below 100%)
 
@@ -117,6 +121,7 @@ reasoning effort with a 131,072-token context, with the same harness, jobs, limi
 | Mistral | `stream` (event-stream parser) | 1 | one line of a megabyte, fed byte by byte, takes far too long; the other 50 checks pass |
 | Mistral | `reserve` (stock reservations) | 1 | cancelling a reservation adds the goods to the stock a second time |
 | Mistral | `scratch` (Markdown tables to CSV) | 1 | insists on three dashes in the separator row, which the job doesn't ask for |
+| Glimmer | `merge` (three layers of settings) | 4 | the merged settings are right, but saved as `settings/merged.json`; the job says "into merged.json" and the check looks in the main folder, where Mistral and Qwen put it every time |
 | Qwen | `patch` (apply diffs) | 3 | accepts a damaged patch (2 rounds), takes a match that isn't the nearest (1); in the third, time ran out with a tool that refuses ordinary diffs |
 | Qwen | `recur` | 2 | one check short when time ran out; wrong time in a daylight-saving gap and an error for a rule that never matches |
 | Qwen | `fast` | 1 | time ran out before the report was faster |
@@ -136,6 +141,9 @@ reasoning effort with a 131,072-token context, with the same harness, jobs, limi
 - Both models ran with a limit on their thinking. Mistral's was set on purpose (`--think-limit 600`). Qwen's is a default of B-Line's start script, 8,192 tokens, and went unnoticed
   until after these results were first published: it cut 24 of Qwen's 518 answers in the hard jobs and none in the everyday ones. That happened in five of its seven misses, and in nine jobs that
   it still got right.
+- Glimmer's rounds are the second set. In the first, one job ended after a second because the model had written a tool's name twice (`glob.glob`) and B-Line returned the call as text. The server now
+  understands that ([how](muse-glimmer.md#what-made-the-difference)), and all nine rounds were run again. The first set had 59 of 63 right
+  ([raw results](../bench/results/agent_glimmer_first.jsonl)), this one has 59.
 - Low effort is Mistral's best setting for these jobs. Qwen was also run once at its normal effort before the final rounds: 6 of 8 hard jobs in 1,504 s, against 6 of 8 in 1,392 s at low
   effort. Those runs used an earlier version of the kit.
 - One Mistral round of the hard jobs was thrown out and run again: a test program written by the model used up the machine's memory and the server shut itself

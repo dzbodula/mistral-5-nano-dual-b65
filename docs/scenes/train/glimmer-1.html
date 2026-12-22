@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#8ec9e8;}
+canvas{display:block;}
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8ec9e8);
+scene.fog = new THREE.Fog(0x9fd0e8, 55, 135);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 300);
+
+scene.add(new THREE.HemisphereLight(0xcfe8ff, 0x6d9a55, 0.95));
+const sun = new THREE.DirectionalLight(0xfff1c4, 1.9);
+sun.position.set(22, 32, 14);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -26;
+sun.shadow.camera.right = 26;
+sun.shadow.camera.top = 26;
+sun.shadow.camera.bottom = -26;
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 90;
+sun.shadow.bias = -0.0004;
+scene.add(sun);
+
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20240607);
+function rand(min, max) { return min + rng() * (max - min); }
+function pick(arr) { return arr[Math.floor(rng() * arr.length)]; }
+
+function terrainHeight(x, z) {
+  const r = Math.hypot(x, z);
+  let h;
+  if (r <= 13) {
+    h = 1.5 + 0.25 * (1 - r / 13);
+  } else if (r <= 19) {
+    const t = (r - 13) / 6;
+    h = 1.5 * (1 - t * t);
+  } else {
+    h = -(r - 19) * 0.7 - 0.2;
+  }
+  const atten = THREE.MathUtils.smoothstep(Math.abs(r - 11), 1.2, 2.8);
+  h += 0.18 * Math.sin(x * 0.55 + 1.2) * Math.cos(z * 0.48 + 0.6) * atten;
+  h += 0.12 * Math.sin(x * 1.1 + 0.4) * Math.cos(z * 0.95 + 2.0) * atten;
+  if (x < -6.5) {
+    const fx = THREE.MathUtils.clamp((-x - 6.5) / 2.8, 0, 1);
+    const fz = 1 - THREE.MathUtils.clamp((Math.abs(z) - 1.0) / 3.8, 0, 1);
+    h -= 3.4 * fx * fz * fz;
+  }
+  return h;
+}
+
+function stdMat(color, roughness = 0.9, metalness = 0, flatShading = false) {
+  return new THREE.MeshStandardMaterial({ color, roughness, metalness, flatShading });
+}
+function box(w, h, d, material) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  mesh.castShadow = true; mesh.receiveShadow = true;
+  return mesh;
+}
+function cyl(rt, rb, h, material, segments = 12) {
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, segments), material);
+  mesh.castShadow = true; mesh.receiveShadow = true;
+  return mesh;
+}
+function sideVector(tangent) {
+  return new THREE.Vector3(tangent.z, 0, -tangent.x).normalize();
+}
+function prismRoof(width, height, depth, material) {
+  const shape = new THREE.Shape();
+  shape.moveTo(-width / 2, 0);
+  shape.lineTo(width / 2, 0);
+  shape.lineTo(0, height);
+  shape.closePath();
+  const geo = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false, steps: 1 });
+  geo.translate(0, 0, -depth / 2);
+  const mesh = new THREE.Mesh(geo, material);
+  mesh.castShadow = true; mesh.receiveShadow = true;
+  return mesh;
+}
+function createTree() {
+  const group = new THREE.Group();
+  const trunk = cyl(0.13, 0.2, 1.35, stdMat(0x7a5230, 1, 0, true), 7);
+  trunk.position.y = 0.67;
+  group.add(trunk);
+  const greens = [0x3f8f3f, 0x4da34a, 0x357f36, 0x5db04d];
+  const main = new THREE.Mesh(new THREE.IcosahedronGeometry(1.05, 0), stdMat(pick(greens), 1, 0, true));
+  main.position.y = 2.0; main.castShadow = true; main.receiveShadow = true;
+  group.add(main);
+  const b1 = new THREE.Mesh(new THREE.IcosahedronGeometry(0.68, 0), stdMat(pick(greens), 1, 0, true));
+  b1.position.set(0.62, 2.7, 0.18); b1.castShadow = true;
+  group.add(b1);
+  const b2 = new THREE.Mesh(new THREE.IcosahedronGeometry(0.55, 0), stdMat(pick(greens), 1, 0, true));
+  b2.position.set(-0.58, 2.55, -0.2); b2.castShadow = true;
+  group.add(b2);
+  return group;
+}
+
+const blackMat = stdMat(0x222226, 0.5, 0.5);
+const darkMat = stdMat(0x3d3f43, 0.6, 0.4);
+const redMat = stdMat(0xb8322a, 0.65, 0.05);
+const creamMat = stdMat(0xf2e3c0, 0.9);
+const woodMat = stdMat(0x8a6238, 0.9);
+const stoneMat = stdMat(0x9a938a, 1, 0, true);
+const brassMat = stdMat(0xd9a441, 0.3, 0.8);
+const boilerMat = stdMat(0x2b2b2e, 0.45, 0.6);
+const glassMat = new THREE.MeshStandardMaterial({ color: 0x274a66, roughness: 0.25, metalness: 0.2, emissive: 0x6f9fc0, emissiveIntensity: 0.35 });
+const lampMat = new THREE.MeshStandardMaterial({ color: 0xffd76a, emissive: 0xffc84d, emissiveIntensity: 1.2, roughness: 0.4 });
+
+// Island base and water
+const islandBase = new THREE.Mesh(new THREE.CylinderGeometry(19, 12, 3, 36), stdMat(0x7b6a59, 1, 0, true));
+islandBase.position.y = -2.4;
+scene.add(islandBase);
+
+const water = new THREE.Mesh(new THREE.PlaneGeometry(220, 220), new THREE.MeshStandardMaterial({ color: 0x2f8fc4, roughness: 0.35, metalness: 0.05 }));
+water.rotation.x = -Math.PI / 2;
+water.position.y = 0;
+scene.add(water);
+
+const terrainGeo = new THREE.PlaneGeometry(48, 48, 60, 60);
+terrainGeo.rotateX(-Math.PI / 2);
+{
+  const pos = terrainGeo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    pos.setY(i, terrainHeight(pos.getX(i), pos.getZ(i)));
+  }
+  terrainGeo.computeVertexNormals();
+}
+const terrain = new THREE.Mesh(terrainGeo, stdMat(0x69a84f, 1, 0, true));
+terrain.receiveShadow = true;
+scene.add(terrain);
+
+// Track curve: a flat circular loop
+const trackPoints = [];
+for (let i = 0; i < 28; i++) {
+  const a = i / 28 * Math.PI * 2;
+  trackPoints.push(new THREE.Vector3(Math.cos(a) * 11, 1.5, Math.sin(a) * 11));
+}
+const trackCurve = new THREE.CatmullRomCurve3(trackPoints, true, 'centripetal');
+const trackLength = trackCurve.getLength();
+
+// Ballast ribbon
+const BALLAST_N = 240;
+{
+  const positions = [];
+  const indices = [];
+  for (let i = 0; i <= BALLAST_N; i++) {
+    const u = (i % BALLAST_N) / BALLAST_N;
+    const p = trackCurve.getPointAt(u);
+    const s = sideVector(trackCurve.getTangentAt(u));
+    positions.push(p.x + s.x * 1.05, p.y - 0.07, p.z + s.z * 1.05);
+    positions.push(p.x - s.x * 1.05, p.y - 0.07, p.z - s.z * 1.05);
+  }
+  for (let i = 0; i < BALLAST_N; i++) {
+    const a = i * 2;
+    indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x8f867a, roughness: 1, side: THREE.DoubleSide }));
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+}
+
+// Sleepers
+{
+  const count = Math.floor(trackLength / 0.78);
+  const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1.7, 0.12, 0.42), stdMat(0x6b4a2f, 1), count);
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < count; i++) {
+    const u = i / count;
+    const p = trackCurve.getPointAt(u);
+    const q = trackCurve.getPointAt((u + 0.01) % 1);
+    dummy.position.set(p.x, p.y - 0.02, p.z);
+    dummy.lookAt(q);
+    dummy.updateMatrix();
+    inst.setMatrixAt(i, dummy.matrix);
+  }
+  inst.instanceMatrix.needsUpdate = true;
+  inst.castShadow = true; inst.receiveShadow = true;
+  scene.add(inst);
+}
+
+// Rails
+function railCurve(offset) {
+  const pts = [];
+  for (let i = 0; i < 240; i++) {
+    const u = i / 240;
+    const p = trackCurve.getPointAt(u);
+    const s = sideVector(trackCurve.getTangentAt(u));
+    pts.push(new THREE.Vector3(p.x + s.x * offset, p.y + 0.12, p.z + s.z * offset));
+  }
+  return new THREE.CatmullRomCurve3(pts, true, 'centripetal');
+}
+const railMat = stdMat(0xb9bec6, 0.35, 0.85);
+for (const off of [-0.6, 0.6]) {
+  scene.add(new THREE.Mesh(new THREE.TubeGeometry(railCurve(off), 360, 0.045, 6, true), railMat));
+}
+
+// Bridge over the western channel
+const bridgeSegments = [];
+for (let i = 0; i < 240; i++) {
+  const p = trackCurve.getPointAt(i / 240);
+  const n = trackCurve.getPointAt(((i + 1) % 240) / 240);
+  if (p.x < -8.7 && n.x < -8.7) bridgeSegments.push({ p, n });
+}
+const deckMat = stdMat(0x6f6258, 1, 0, true);
+for (const seg of bridgeSegments) {
+  const mid = seg.p.clone().add(seg.n).multiplyScalar(0.5);
+  const len = seg.p.distanceTo(seg.n);
+  const deck = box(2.3, 0.22, len + 0.16, deckMat);
+  deck.position.set(mid.x, seg.p.y - 0.18, seg.n.z === seg.p.z ? mid.z : mid.z);
+  deck.position.set(mid.x, seg.p.y - 0.18, mid.z);
+  deck.lookAt(seg.n.x, deck.position.y, seg.n.z);
+  scene.add(deck);
+  const side = sideVector(seg.n.clone().sub(seg.p).normalize());
+  for (const sign of [-1, 1]) {
+    const rail = box(0.09, 0.09, len + 0.1, stdMat(0x8a7f72, 1));
+    rail.position.set(mid.x + side.x * sign * 1.05, seg.p.y + 0.62, mid.z + side.z * sign * 1.05);
+    rail.lookAt(seg.n.x + side.x * sign * 1.05, rail.position.y, seg.n.z + side.z * sign * 1.05);
+    scene.add(rail);
+  }
+}
+for (let i = 0; i < 240; i += 6) {
+  const p = trackCurve.getPointAt(i / 240);
+  if (p.x > -8.8) continue;
+  const n = trackCurve.getPointAt(((i + 1) % 240) / 240);
+  const pier = box(0.55, 1.35, 0.55, stoneMat);
+  pier.position.set(p.x, 0.67, p.z);
+  pier.lookAt(n.x, 0.67, n.z);
+  scene.add(pier);
+  const cap = box(2.2, 0.18, 0.5, stoneMat);
+  cap.position.set(p.x, 1.36, p.z);
+  cap.lookAt(n.x, 1.36, n.z);
+  scene.add(cap);
+  const side = sideVector(n.clone().sub(p).normalize());
+  for (const sign of [-1, 1]) {
+    const post = cyl(0.06, 0.06, 0.68, darkMat, 8);
+    post.position.set(p.x + side.x * sign * 1.05, p.y + 0.32, p.z + side.z * sign * 1.05);
+    scene.add(post);
+  }
+}
+
+// Tunnel hill (extruded shape with an arch-shaped hole)
+const hillShape = new THREE.Shape();
+hillShape.moveTo(-4.6, 0);
+hillShape.lineTo(4.6, 0);
+hillShape.lineTo(4.6, 1.0);
+hillShape.quadraticCurveTo(3.4, 3.6, 0, 4.5);
+hillShape.quadraticCurveTo(-3.4, 3.6, -4.6, 1.0);
+hillShape.closePath();
+const hole = new THREE.Path();
+hole.moveTo(-1.25, 0);
+hole.lineTo(-1.25, 1.35);
+hole.absarc(0, 1.35, 1.25, Math.PI, 0, true);
+hole.lineTo(1.25, 0);
+hole.closePath();
+hillShape.holes.push(hole);
+const hillGeo = new THREE.ExtrudeGeometry(hillShape, { depth: 5, bevelEnabled: false, steps: 1, curveSegments: 14 });
+hillGeo.translate(0, 0, -2.5);
+const hill = new THREE.Mesh(hillGeo, stdMat(0x5e8f4e, 1, 0, true));
+hill.position.set(10.9, 1.35, 0);
+hill.castShadow = true; hill.receiveShadow = true;
+scene.add(hill);
+for (const face of [-2.56, 2.56]) {
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(1.38, 0.16, 10, 24, Math.PI), stoneMat);
+  ring.position.set(10.9, 2.7, face);
+  ring.castShadow = true;
+  scene.add(ring);
+  for (const sign of [-1, 1]) {
+    const pillar = box(0.38, 1.35, 0.38, stoneMat);
+    pillar.position.set(10.9 + sign * 1.32, 2.05, face);
+    scene.add(pillar);
+  }
+}
+for (const tz of [-1.3, 1.3]) {
+  const hillTree = createTree();
+  hillTree.position.set(10.9, 5.55, tz);
+  hillTree.scale.setScalar(1.1);
+  scene.add(hillTree);
+}
+
+// Station on the south side
+const platform = box(7.6, 0.35, 2.1, stdMat(0xcfc7b5, 1));
+platform.position.set(0, 1.62, -12.9);
+scene.add(platform);
+const platformEdge = box(7.6, 0.07, 0.28, stdMat(0xe3b93a, 0.9));
+platformEdge.position.set(0, 1.83, -11.96);
+scene.add(platformEdge);
+const walls = box(4.6, 2.3, 2.6, creamMat);
+walls.position.set(0, 2.55, -14.6);
+scene.add(walls);
+const stationRoof = prismRoof(5.2, 0.95, 3.2, redMat);
+stationRoof.position.set(0, 3.7, -14.6);
+scene.add(stationRoof);
+for (const wx of [-1.7, 1.7]) {
+  const win = box(0.7, 0.8, 0.08, glassMat);
+  win.position.set(wx, 2.7, -13.27);
+  scene.add(win);
+}
+const door = box(0.9, 1.6, 0.08, woodMat);
+door.position.set(0, 2.2, -13.27);
+scene.add(door);
+for (const sign of [-1, 1]) {
+  const sideWin = box(0.08, 0.7, 0.7, glassMat);
+  sideWin.position.set(sign * 2.34, 2.7, -14.6);
+  scene.add(sideWin);
+}
+const clockFace = cyl(0.38, 0.38, 0.1, stdMat(0xffffff, 0.6), 20);
+clockFace.rotation.x = Math.PI / 2;
+clockFace.position.set(0, 3.35, -13.25);
+scene.add(clockFace);
+const clockHand1 = box(0.05, 0.24, 0.03, blackMat);
+clockHand1.position.set(0, 3.35, -13.18);
+scene.add(clockHand1);
+const clockHand2 = box(0.18, 0.05, 0.03, blackMat);
+clockHand2.position.set(0, 3.35, -13.18);
+scene.add(clockHand2);
+for (const px of [-2.9, 2.9]) {
+  const pole = cyl(0.07, 0.07, 1.5, woodMat, 8);
+  pole.position.set(px, 2.55, -12.4);
+  scene.add(pole);
+}
+const canopy = box(6.4, 0.1, 2.3, redMat);
+canopy.position.set(0, 3.32, -12.6);
+canopy.rotation.x = 0.08;
+scene.add(canopy);
+const benchSeat = box(1.6, 0.08, 0.45, woodMat);
+benchSeat.position.set(-1.8, 2.0, -12.9);
+scene.add(benchSeat);
+for (const lx of [-2.4, -1.2]) {
+  const leg = box(0.08, 0.3, 0.35, darkMat);
+  leg.position.set(lx, 1.85, -12.9);
+  scene.add(leg);
+}
+for (const lx of [-3.5, 3.5]) {
+  const lampPole = cyl(0.06, 0.06, 2.2, blackMat, 8);
+  lampPole.position.set(lx, 2.9, -12.6);
+  scene.add(lampPole);
+  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.17, 10, 8), lampMat);
+  lamp.position.set(lx, 4.08, -12.6);
+  scene.add(lamp);
+}
+
+// Signal post
+{
+  const sx = 2.9, sz = -9.1, sy = terrainHeight(sx, sz);
+  const pole = cyl(0.07, 0.07, 2.6, blackMat, 8);
+  pole.position.set(sx, sy + 1.3, sz);
+  scene.add(pole);
+  const head = box(0.36, 0.72, 0.2, blackMat);
+  head.position.set(sx, sy + 2.6, sz);
+  scene.add(head);
+  const redLamp = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), new THREE.MeshStandardMaterial({ color: 0xff5544, emissive: 0xff3322, emissiveIntensity: 1 }));
+  redLamp.position.set(sx, sy + 2.79, sz);
+  scene.add(redLamp);
+  const greenLamp = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), new THREE.MeshStandardMaterial({ color: 0x44ff88, emissive: 0x22cc55, emissiveIntensity: 1 }));
+  greenLamp.position.set(sx, sy + 2.42, sz);
+  scene.add(greenLamp);
+}
+
+// Trees, rocks and grass tufts
+let placedTrees = 0, attempts = 0;
+while (placedTrees < 36 && attempts < 350) {
+  attempts++;
+  const a = rng() * Math.PI * 2;
+  const r = 2.5 + rng() * 15;
+  const x = Math.cos(a) * r, z = Math.sin(a) * r;
+  if (Math.abs(r - 11) < 2.3) continue;
+  if (x < -6.2 && Math.abs(z) < 5.6) continue;
+  if (Math.hypot(x - 10.9, z) < 6.0) continue;
+  if (Math.hypot(x, z + 14.5) < 5.5) continue;
+  const tree = createTree();
+  tree.position.set(x, terrainHeight(x, z) - 0.05, z);
+  tree.rotation.y = rng() * Math.PI * 2;
+  tree.scale.setScalar(rand(0.8, 1.45));
+  scene.add(tree);
+  placedTrees++;
+}
+let placedRocks = 0; attempts = 0;
+while (placedRocks < 12 && attempts < 200) {
+  attempts++;
+  const a = rng() * Math.PI * 2;
+  const r = 3 + rng() * 14;
+  const x = Math.cos(a) * r, z = Math.sin(a) * r;
+  if (Math.abs(r - 11) < 1.9) continue;
+  if (x < -6.2 && Math.abs(z) < 5.6) continue;
+  if (Math.hypot(x - 10.9, z) < 5.5) continue;
+  if (Math.hypot(x, z + 14.5) < 4.5) continue;
+  const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(rand(0.35, 0.65), 0), stdMat(0x8b8b85, 1, 0, true));
+  rock.position.set(x, terrainHeight(x, z) + 0.12, z);
+  rock.rotation.set(rand(0, 3), rand(0, 3), rand(0, 3));
+  rock.scale.y = 0.7;
+  rock.castShadow = true;
+  scene.add(rock);
+  placedRocks++;
+}
+for (let i = 0; i < 50; i++) {
+  const a = rng() * Math.PI * 2;
+  const r = 2 + rng() * 15;
+  const x = Math.cos(a) * r, z = Math.sin(a) * r;
+  if (Math.abs(r - 11) < 1.4) continue;
+  if (x < -6.2 && Math.abs(z) < 5.6) continue;
+  if (Math.hypot(x - 10.9, z) < 5.0) continue;
+  if (Math.hypot(x, z + 14.5) < 4.0) continue;
+  const tuft = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.45, 5), stdMat(rng() > 0.15 ? 0x4f9a42 : 0xe3d24a, 1, 0, true));
+  tuft.position.set(x, terrainHeight(x, z) + 0.2, z);
+  scene.add(tuft);
+}
+
+// Clouds
+const clouds = [];
+const cloudMat = stdMat(0xffffff, 1);
+for (let i = 0; i < 7; i++) {
+  const cloud = new THREE.Group();
+  for (let j = 0; j < 4; j++) {
+    const puff = new THREE.Mesh(new THREE.SphereGeometry(rand(0.9, 1.6), 10, 8), cloudMat);
+    puff.position.set((j - 1.5) * 1.3, rand(-0.2, 0.25), rand(-0.4, 0.4));
+    puff.scale.y = 0.55;
+    cloud.add(puff);
+  }
+  cloud.position.set(rand(-32, 32), rand(12, 17), rand(-32, 32));
+  cloud.scale.setScalar(rand(1.2, 2.0));
+  scene.add(cloud);
+  clouds.push(cloud);
+}
+
+// Train
+function createWheel(radius, width) {
+  const pivot = new THREE.Group();
+  const tire = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, width, 20), stdMat(0x303236, 0.45, 0.7));
+  tire.rotation.z = Math.PI / 2;
+  tire.castShadow = true;
+  pivot.add(tire);
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.32, radius * 0.32, width + 0.08, 10), brassMat);
+  hub.rotation.z = Math.PI / 2;
+  hub.castShadow = true;
+  pivot.add(hub);
+  return { pivot, radius };
+}
+function addWheel(group, wheels, x, z, radius, width = 0.15) {
+  const w = createWheel(radius, width);
+  w.pivot.position.set(x, radius + 0.12, z);
+  group.add(w.pivot);
+  wheels.push(w);
+  return w;
+}
+function createLocomotive() {
+  const group = new THREE.Group();
+  const wheels = [];
+  const running = box(1.45, 0.1, 3.9, darkMat);
+  running.position.set(0, 0.55, 0); group.add(running);
+  const chassis = box(1.3, 0.25, 3.4, blackMat);
+  chassis.position.set(0, 0.32, -0.1); group.add(chassis);
+  const boiler = cyl(0.55, 0.55, 2.5, boilerMat, 20);
+  boiler.rotation.x = Math.PI / 2; boiler.position.set(0, 0.98, 0.45); group.add(boiler);
+  const smokebox = cyl(0.58, 0.58, 0.45, stdMat(0x3a3d40, 0.5, 0.6), 20);
+  smokebox.rotation.x = Math.PI / 2; smokebox.position.set(0, 0.98, 1.85); group.add(smokebox);
+  const front = cyl(0.58, 0.58, 0.06, darkMat, 20);
+  front.rotation.x = Math.PI / 2; front.position.set(0, 0.98, 2.09); group.add(front);
+  for (const bz of [1.25, 0.35, -0.45]) {
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.56, 0.035, 8, 24), brassMat);
+    band.rotation.y = Math.PI / 2;
+    band.position.set(0, 0.98, bz);
+    band.castShadow = true;
+    group.add(band);
+  }
+  const chimneyBase = cyl(0.16, 0.19, 0.35, blackMat, 12);
+  chimneyBase.position.set(0, 1.62, 1.55); group.add(chimneyBase);
+  const chimneyTop = cyl(0.30, 0.17, 0.24, blackMat, 12);
+  chimneyTop.position.set(0, 1.92, 1.55); group.add(chimneyTop);
+  const chimneyMouth = cyl(0.22, 0.22, 0.05, stdMat(0x111111, 1), 12);
+  chimneyMouth.position.set(0, 2.05, 1.55); group.add(chimneyMouth);
+  const dome = cyl(0.32, 0.32, 0.28, brassMat, 14);
+  dome.position.set(0, 1.58, 0.55); group.add(dome);
+  const domeTop = new THREE.Mesh(new THREE.SphereGeometry(0.32, 12, 8), brassMat);
+  domeTop.scale.y = 0.6; domeTop.position.set(0, 1.72, 0.55); domeTop.castShadow = true;
+  group.add(domeTop);
+  const whistle = cyl(0.08, 0.08, 0.32, brassMat, 10);
+  whistle.position.set(0, 1.62, -0.3); group.add(whistle);
+  const cab = box(1.5, 1.55, 1.45, redMat);
+  cab.position.set(0, 1.28, -1.25); group.add(cab);
+  const cabRoof = box(1.75, 0.12, 1.7, darkMat);
+  cabRoof.position.set(0, 2.13, -1.25); group.add(cabRoof);
+  for (const sign of [-1, 1]) {
+    const cabWin = box(0.06, 0.6, 0.7, glassMat);
+    cabWin.position.set(sign * 0.77, 1.55, -1.25); group.add(cabWin);
+  }
+  const cabFrontWin = box(0.7, 0.55, 0.06, glassMat);
+  cabFrontWin.position.set(0, 1.55, -0.51); group.add(cabFrontWin);
+  const beam = box(1.5, 0.3, 0.12, redMat);
+  beam.position.set(0, 0.42, 2.12); group.add(beam);
+  for (const sign of [-1, 1]) {
+    const buffer = cyl(0.11, 0.11, 0.22, darkMat, 10);
+    buffer.rotation.x = Math.PI / 2; buffer.position.set(sign * 0.5, 0.42, 2.24); group.add(buffer);
+    const bufferFace = cyl(0.17, 0.17, 0.05, redMat, 12);
+    bufferFace.rotation.x = Math.PI / 2; bufferFace.position.set(sign * 0.5, 0.42, 2.36); group.add(bufferFace);
+  }
+  const headlamp = box(0.28, 0.28, 0.18, lampMat);
+  headlamp.position.set(0, 1.62, 2.1); group.add(headlamp);
+  const plow = box(1.1, 0.7, 0.08, redMat);
+  plow.position.set(0, 0.3, 2.3); plow.rotation.x = -0.65; group.add(plow);
+  addWheel(group, wheels, -0.62, 0.65, 0.45, 0.16);
+  addWheel(group, wheels, 0.62, 0.65, 0.45, 0.16);
+  addWheel(group, wheels, -0.62, -0.65, 0.45, 0.16);
+  addWheel(group, wheels, 0.62, -0.65, 0.45, 0.16);
+  addWheel(group, wheels, -0.62, 1.6, 0.28, 0.13);
+  addWheel(group, wheels, 0.62, 1.6, 0.28, 0.13);
+  addWheel(group, wheels, -0.62, -1.55, 0.28, 0.13);
+  addWheel(group, wheels, 0.62, -1.55, 0.28, 0.13);
+  return { group, wheels };
+}
+function createCarriage(color) {
+  const group = new THREE.Group();
+  const wheels = [];
+  const frame = box(1.35, 0.22, 2.7, darkMat);
+  frame.position.set(0, 0.48, 0); group.add(frame);
+  const body = box(1.45, 1.05, 2.55, stdMat(color, 0.65, 0.05));
+  body.position.set(0, 1.12, 0); group.add(body);
+  const stripe = box(1.47, 0.12, 2.57, creamMat);
+  stripe.position.set(0, 0.8, 0); group.add(stripe);
+  const roof = prismRoof(1.65, 0.28, 2.85, stdMat(0xb8bcc2, 0.8));
+  roof.position.set(0, 1.645, 0); group.add(roof);
+  for (const sign of [-1, 1]) {
+    for (const wz of [-0.78, 0, 0.78]) {
+      const win = box(0.06, 0.45, 0.45, glassMat);
+      win.position.set(sign * 0.74, 1.25, wz); group.add(win);
+    }
+  }
+  for (const sign of [-1, 1]) {
+    const endDoor = box(0.45, 0.8, 0.06, woodMat);
+    endDoor.position.set(0, 1.05, sign * 1.29); group.add(endDoor);
+  }
+  addWheel(group, wheels, -0.62, 0.9, 0.34, 0.14);
+  addWheel(group, wheels, 0.62, 0.9, 0.34, 0.14);
+  addWheel(group, wheels, -0.62, -0.9, 0.34, 0.14);
+  addWheel(group, wheels, 0.62, -0.9, 0.34, 0.14);
+  return { group, wheels };
+}
+const loco = createLocomotive();
+scene.add(loco.group);
+const carriage1 = createCarriage(0xc03a2e);
+scene.add(carriage1.group);
+const carriage2 = createCarriage(0x2e7d4f);
+scene.add(carriage2.group);
+const vehicles = [
+  { group: loco.group, wheels: loco.wheels, offset: 0 },
+  { group: carriage1.group, wheels: carriage1.wheels, offset: 4.35 },
+  { group: carriage2.group, wheels: carriage2.wheels, offset: 7.9 }
+];
+
+// Smoke
+const firstPoint = new THREE.Vector3();
+const firstTangent = new THREE.Vector3(0, 0, 1);
+const smokePuffs = [];
+const smokeGeometry = new THREE.IcosahedronGeometry(1, 0);
+for (let i = 0; i < 50; i++) {
+  const mesh = new THREE.Mesh(smokeGeometry, new THREE.MeshBasicMaterial({ color: 0xf7f7f7, transparent: true, opacity: 0, depthWrite: false }));
+  mesh.visible = false;
+  scene.add(mesh);
+  smokePuffs.push({ mesh, age: 0, life: 1, velocity: new THREE.Vector3(), active: false, spin: 0 });
+}
+function emitSmoke() {
+  const puff = smokePuffs.find(p => !p.active);
+  if (!puff) return;
+  puff.mesh.position.copy(firstPoint);
+  puff.mesh.position.addScaledVector(firstTangent, 1.55);
+  puff.mesh.position.y += 2.05;
+  puff.mesh.position.x += rand(-0.08, 0.08);
+  puff.mesh.position.z += rand(-0.08, 0.08);
+  puff.velocity.set(-firstTangent.x * 1.15 + rand(-0.25, 0.25), rand(2.2, 2.8), -firstTangent.z * 1.15 + rand(-0.25, 0.25));
+  puff.age = 0;
+  puff.life = rand(1.7, 2.6);
+  puff.active = true;
+  puff.spin = rand(-1, 1);
+  puff.mesh.visible = true;
+  puff.mesh.scale.setScalar(0.28);
+}
+function updateSmoke(dt) {
+  for (const puff of smokePuffs) {
+    if (!puff.active) continue;
+    puff.age += dt;
+    if (puff.age >= puff.life) {
+      puff.active = false;
+      puff.mesh.visible = false;
+      continue;
+    }
+    puff.velocity.y += 0.9 * dt;
+    puff.velocity.multiplyScalar(1 - 0.15 * dt);
+    puff.mesh.position.addScaledVector(puff.velocity, dt);
+    const t = puff.age / puff.life;
+    puff.mesh.scale.setScalar(0.28 + t * 1.7);
+    puff.mesh.material.opacity = 0.68 * Math.min(1, t * 10) * (1 - t);
+    puff.mesh.rotation.x += puff.spin * dt;
+    puff.mesh.rotation.y += puff.spin * 0.7 * dt;
+  }
+}
+
+const TRAIN_SPEED = 3.4;
+const clock = new THREE.Clock();
+let elapsed = 0;
+let trainDistance = 0;
+let smokeTimer = 0;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  elapsed += dt;
+  trainDistance += TRAIN_SPEED * dt;
+  for (const vehicle of vehicles) {
+    const u = (((trainDistance - vehicle.offset) / trackLength) % 1 + 1) % 1;
+    const p = trackCurve.getPointAt(u);
+    const t = trackCurve.getTangentAt(u);
+    vehicle.group.position.copy(p);
+    vehicle.group.lookAt(p.x + t.x, p.y + t.y, p.z + t.z);
+    for (const w of vehicle.wheels) {
+      w.pivot.rotation.x = trainDistance / w.radius;
+    }
+    if (vehicle === vehicles[0]) {
+      firstPoint.copy(p);
+      firstTangent.copy(t);
+    }
+  }
+  smokeTimer += dt;
+  if (smokeTimer > 0.09) {
+    smokeTimer = 0;
+    emitSmoke();
+  }
+  updateSmoke(dt);
+  for (const cloud of clouds) {
+    cloud.position.x += dt * 0.35;
+    if (cloud.position.x > 38) cloud.position.x = -38;
+  }
+  const angle = elapsed * 0.07;
+  camera.position.set(Math.cos(angle) * 28.5, 14 + 1.8 * Math.sin(elapsed * 0.13), Math.sin(angle) * 28.5);
+  camera.lookAt(0, 1.4, 0);
+  renderer.render(scene, camera);
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

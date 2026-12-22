@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#a8cbe0}
+canvas{display:block}
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+function smooth01(a,b,x){ const t = clamp((x-a)/(b-a),0,1); return t*t*(3-2*t); }
+function wrapAngle(a){ while(a>Math.PI) a-=Math.PI*2; while(a<-Math.PI) a+=Math.PI*2; return a; }
+function makeRng(seed){
+  return function(){
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function angDiff(a,b){ return wrapAngle(a-b); }
+
+const RX = 7.6, RZ = 5.3;
+function pondPoint(theta, scale=1){
+  const f = 1 + 0.07*Math.sin(3*theta+0.8) + 0.04*Math.sin(6*theta+2.1);
+  return new THREE.Vector2(Math.cos(theta)*RX*f*scale, Math.sin(theta)*RZ*f*scale);
+}
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xa8cbe0);
+scene.fog = new THREE.Fog(0xa8cbe0, 32, 68);
+
+const camera = new THREE.PerspectiveCamera(46, window.innerWidth/window.innerHeight, 0.1, 120);
+camera.position.set(13.8, 9.2, 0);
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const hemi = new THREE.HemisphereLight(0xcfe4ff, 0x6d7f4d, 0.95);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff2d8, 2.3);
+sun.position.set(9, 14, 7);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -13; sun.shadow.camera.right = 13;
+sun.shadow.camera.top = 13; sun.shadow.camera.bottom = -13;
+sun.shadow.camera.near = 1; sun.shadow.camera.far = 40;
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+const fill = new THREE.DirectionalLight(0xbdd8ff, 0.35);
+fill.position.set(-8, 6, -9);
+scene.add(fill);
+
+function makePolarGeometry(ringCount, segmentCount, maxScale, yFunction){
+  const positions=[], uvs=[], indices=[];
+  positions.push(0, yFunction(0), 0); uvs.push(0.5, 0);
+  for(let i=1;i<=ringCount;i++){
+    const d=i/ringCount, y=yFunction(d);
+    for(let j=0;j<segmentCount;j++){
+      const theta=j/segmentCount*Math.PI*2;
+      const p=pondPoint(theta, d*maxScale);
+      positions.push(p.x, y, p.y);
+      uvs.push(j/segmentCount, d);
+    }
+  }
+  for(let j=0;j<segmentCount;j++){
+    const n=(j+1)%segmentCount;
+    indices.push(0, n, j);
+  }
+  for(let i=1;i<ringCount;i++){
+    for(let j=0;j<segmentCount;j++){
+      const n=(j+1)%segmentCount;
+      const a=1+(i-1)*segmentCount+j;
+      const b=1+(i-1)*segmentCount+n;
+      const c=1+i*segmentCount+j;
+      const d=1+i*segmentCount+n;
+      indices.push(a,b,c, b,d,c);
+    }
+  }
+  const geo=new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions,3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs,2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const basinY = d => {
+  if(d<=0.68) return -0.85;
+  const s=(d-0.68)/0.32;
+  return -0.85 + (s*s*(3-2*s))*0.85;
+};
+const basinGeo = makePolarGeometry(30, 96, 1, basinY);
+{
+  const uvA=basinGeo.attributes.uv, cols=[];
+  const sand=new THREE.Color(0xd9c69e), mud=new THREE.Color(0x857557), col=new THREE.Color();
+  for(let i=0;i<uvA.count;i++){
+    const d=uvA.getY(i), theta=uvA.getX(i)*Math.PI*2;
+    const t = d<0.68 ? d/0.68*0.35 : 0.35+(d-0.68)/0.32*0.65;
+    col.copy(sand).lerp(mud, t);
+    const n1=Math.sin(theta*9.7+d*23.0)*0.5+0.5;
+    const n2=Math.sin(theta*27.3-d*41.0+1.7)*0.5+0.5;
+    col.multiplyScalar(0.92+0.12*n1+0.06*n2);
+    if(n2>0.82) col.multiplyScalar(0.72);
+    cols.push(col.r,col.g,col.b);
+  }
+  basinGeo.setAttribute('color', new THREE.Float32BufferAttribute(cols,3));
+}
+const basin = new THREE.Mesh(basinGeo, new THREE.MeshStandardMaterial({vertexColors:true, roughness:0.96, metalness:0}));
+basin.receiveShadow = true;
+scene.add(basin);
+
+const causticsUniforms = { uTime:{value:0} };
+const causticsGeo = makePolarGeometry(20, 96, 0.70, () => -0.835);
+const caustics = new THREE.Mesh(causticsGeo, new THREE.ShaderMaterial({
+  uniforms: causticsUniforms,
+  transparent:true, depthWrite:false, blending:THREE.AdditiveBlending,
+  vertexShader:`
+    varying vec3 vWorldPos; varying vec2 vUv;
+    void main(){ vUv=uv; vec4 wp=modelMatrix*vec4(position,1.0); vWorldPos=wp.xyz; gl_Position=projectionMatrix*viewMatrix*wp; }
+  `,
+  fragmentShader:`
+    uniform float uTime; varying vec3 vWorldPos; varying vec2 vUv;
+    float caustic(vec2 uv, float time){
+      vec2 p = mod(uv*6.2831853, 6.2831853) - 250.0;
+      vec2 i = vec2(p); float c = 1.0; float inten = 0.005;
+      for(int n=0;n<4;n++){
+        float tt = time * (1.0 - (3.5/float(n+1)));
+        i = p + vec2(cos(tt-i.x)+sin(tt+i.y), sin(tt-i.y)+cos(tt+i.x));
+        c += 1.0/length(vec2(p.x/(sin(i.x+tt)/inten), p.y/(cos(i.y+tt)/inten)));
+      }
+      c /= 7.0; c = 1.17 - pow(c, 1.4);
+      return pow(abs(c), 8.0);
+    }
+    void main(){
+      float c = caustic(vWorldPos.xz*0.45, uTime*0.6);
+      float fade = smoothstep(0.70, 0.45, vUv.y);
+      float a = c * fade * 0.85;
+      if(a < 0.004) discard;
+      gl_FragColor = vec4(vec3(1.0,0.97,0.85)*(0.6+c), a);
+    }
+  `
+}));
+caustics.renderOrder = 1;
+scene.add(caustics);
+
+const fishUniforms = Array.from({length:8}, () => new THREE.Vector3(0,-100,0));
+const waterUniforms = {
+  uTime:{value:0},
+  uSunDir:{value:new THREE.Vector3(9,14,7).normalize()},
+  uFish:{value:fishUniforms}
+};
+const waterGeo = makePolarGeometry(24, 96, 1, () => 0.08);
+const water = new THREE.Mesh(waterGeo, new THREE.ShaderMaterial({
+  uniforms: waterUniforms,
+  transparent:true, depthWrite:false,
+  vertexShader:`
+    varying vec3 vWorldPos; varying vec2 vUv; varying vec3 vViewDir;
+    void main(){
+      vUv=uv;
+      vec4 wp=modelMatrix*vec4(position,1.0);
+      vWorldPos=wp.xyz;
+      vViewDir=normalize(cameraPosition-wp.xyz);
+      gl_Position=projectionMatrix*viewMatrix*wp;
+    }
+  `,
+  fragmentShader:`
+    uniform float uTime; uniform vec3 uSunDir; uniform vec3 uFish[8];
+    varying vec3 vWorldPos; varying vec2 vUv; varying vec3 vViewDir;
+    void main(){
+      vec3 wp=vWorldPos; float t=uTime;
+      vec3 n=vec3(0.0,1.0,0.0);
+      float e1=sin(wp.x*1.35+t*1.3)*0.045;
+      float e2=sin(wp.z*1.70-t*1.6)*0.045;
+      float e3=sin((wp.x+wp.z)*0.85+t*0.9)*0.03;
+      n.x+=e1+e3; n.z+=e2+e3;
+      for(int i=0;i<8;i++){
+        vec2 d=wp.xz-uFish[i].xz;
+        float dist=length(d);
+        float ring=sin(dist*22.0-t*7.0)*exp(-dist*0.85);
+        n.x+=d.x/(dist+0.08)*ring*0.14;
+        n.z+=d.y/(dist+0.08)*ring*0.14;
+      }
+      n=normalize(n);
+      vec3 viewDir=normalize(vViewDir);
+      float fres=pow(1.0-max(dot(n,viewDir),0.0),3.0);
+      vec3 shallow=vec3(0.52,0.80,0.78);
+      vec3 deep=vec3(0.13,0.42,0.48);
+      vec3 col=mix(deep, shallow, smoothstep(0.35,1.0,vUv.y)*0.65);
+      col=mix(col, vec3(0.82,0.90,0.95), fres*0.75);
+      vec3 refl=reflect(-uSunDir,n);
+      float spec=pow(max(dot(refl,viewDir),0.0),140.0);
+      col+=vec3(1.0,0.98,0.9)*spec*1.4;
+      col+=vec3(0.04)*sin(wp.x*6.0+t*2.0)*sin(wp.z*5.0-t*1.7);
+      float alpha=clamp(0.34+fres*0.38+spec*0.25,0.0,0.88);
+      gl_FragColor=vec4(col,alpha);
+    }
+  `
+}));
+water.renderOrder = 2;
+scene.add(water);
+
+{
+  const seg=96, pos=[], cols=[], idx=[];
+  const inner=new THREE.Color(0x8a7a5c), outer=new THREE.Color(0x6e604a);
+  for(let j=0;j<seg;j++){
+    const th=j/seg*Math.PI*2;
+    const a=pondPoint(th,1.0), b=pondPoint(th,1.08);
+    pos.push(a.x,0,a.y, b.x,-0.09,b.y);
+    cols.push(inner.r,inner.g,inner.b, outer.r,outer.g,outer.b);
+  }
+  for(let j=0;j<seg;j++){
+    const n=(j+1)%seg, a=2*j, b=2*n, c=2*j+1, d=2*n+1;
+    idx.push(a,b,c, b,d,c);
+  }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(cols,3));
+  g.setIndex(idx); g.computeVertexNormals();
+  const skirt=new THREE.Mesh(g, new THREE.MeshStandardMaterial({vertexColors:true, roughness:1, side:THREE.DoubleSide}));
+  scene.add(skirt);
+}
+
+function makeGrassTexture(){
+  const c=document.createElement('canvas'); c.width=c.height=256;
+  const ctx=c.getContext('2d');
+  ctx.fillStyle='#5f8d46'; ctx.fillRect(0,0,256,256);
+  const greens=['#4f783c','#6b9c52','#7aab5e','#547f40','#84b565','#476f36'];
+  for(let i=0;i<5200;i++){
+    ctx.fillStyle=greens[(Math.random()*greens.length)|0];
+    ctx.fillRect(Math.random()*256, Math.random()*256, 1+Math.random()*3, 2+Math.random()*4);
+  }
+  for(let i=0;i<260;i++){
+    ctx.fillStyle='rgba(210,190,120,0.25)';
+    ctx.fillRect(Math.random()*256, Math.random()*256, 2, 2);
+  }
+  const tex=new THREE.CanvasTexture(c);
+  tex.wrapS=tex.wrapT=THREE.RepeatWrapping;
+  tex.repeat.set(0.18,0.18);
+  tex.colorSpace=THREE.SRGBColorSpace;
+  tex.anisotropy=8;
+  return tex;
+}
+{
+  const shape=new THREE.Shape();
+  shape.absarc(0,0,34,0,Math.PI*2,false);
+  const hole=new THREE.Path();
+  for(let j=0;j<128;j++){
+    const p=pondPoint(j/128*Math.PI*2, 1.05);
+    if(j===0) hole.moveTo(p.x,-p.y); else hole.lineTo(p.x,-p.y);
+  }
+  hole.closePath();
+  shape.holes.push(hole);
+  const geo=new THREE.ShapeGeometry(shape, 64);
+  const ground=new THREE.Mesh(geo, new THREE.MeshStandardMaterial({map:makeGrassTexture(), roughness:1}));
+  ground.rotation.x=-Math.PI/2;
+  ground.receiveShadow=true;
+  scene.add(ground);
+}
+
+function makeRockGeometry(offset){
+  const geo=new THREE.IcosahedronGeometry(1,1);
+  const a=geo.attributes.position, v=new THREE.Vector3();
+  for(let i=0;i<a.count;i++){
+    v.fromBufferAttribute(a,i);
+    const n=v.clone().normalize();
+    const f=1+0.18*Math.sin(n.x*6.1+offset)*Math.cos(n.y*5.3+offset*1.7)+0.12*Math.sin(n.z*8.4+n.x*3.0+offset);
+    v.multiplyScalar(f); v.y*=0.65;
+    a.setXYZ(i,v.x,v.y,v.z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+{
+  const rng=makeRng(777);
+  const rockGeos=[makeRockGeometry(0), makeRockGeometry(2.3), makeRockGeometry(4.1)];
+  const rockMats=[0x9a9a94,0x7f857e,0xb0a898,0x8b8578].map(c=>new THREE.MeshStandardMaterial({color:c, roughness:0.96, flatShading:true}));
+  for(let k=0;k<42;k++){
+    if(rng()<0.12) continue;
+    const th=k/42*Math.PI*2+rng()*0.08;
+    const p=pondPoint(th, 1.03+rng()*0.05);
+    const m=new THREE.Mesh(rockGeos[(rng()*3)|0], rockMats[(rng()*rockMats.length)|0]);
+    m.position.set(p.x, 0.06, p.y);
+    m.scale.set(0.45+rng()*0.5, 0.28+rng()*0.3, 0.4+rng()*0.45);
+    m.rotation.set((rng()-0.5)*0.3, rng()*Math.PI*2, (rng()-0.5)*0.3);
+    m.castShadow=true; m.receiveShadow=true;
+    scene.add(m);
+  }
+  for(let k=0;k<9;k++){
+    const th=rng()*Math.PI*2;
+    const p=pondPoint(th, 0.86+rng()*0.07);
+    const m=new THREE.Mesh(rockGeos[(rng()*3)|0], rockMats[(rng()*rockMats.length)|0]);
+    m.position.set(p.x, -0.14, p.y);
+    m.scale.set(0.35+rng()*0.3, 0.22+rng()*0.2, 0.3+rng()*0.3);
+    m.rotation.y=rng()*Math.PI*2;
+    m.receiveShadow=true;
+    scene.add(m);
+  }
+}
+
+function makePadGeometry(radius, startAngle){
+  const shape=new THREE.Shape();
+  shape.moveTo(0,0);
+  shape.absarc(0,0,radius,startAngle,startAngle+Math.PI*2-0.55,false);
+  shape.lineTo(0,0);
+  const geo=new THREE.ShapeGeometry(shape, 28);
+  geo.rotateX(-Math.PI/2);
+  const a=geo.attributes.position;
+  for(let i=0;i<a.count;i++){
+    const x=a.getX(i), z=a.getZ(i);
+    const r=Math.hypot(x,z)/radius;
+    let y=(1-r*r)*0.045;
+    if(r>0.9) y-=(r-0.9)*0.12;
+    a.setY(i,y);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+const petalGeo=new THREE.SphereGeometry(0.085,10,8);
+const petalCenterGeo=new THREE.SphereGeometry(0.045,10,8);
+function makeFlower(hex){
+  const g=new THREE.Group();
+  const mat=new THREE.MeshStandardMaterial({color:hex, roughness:0.55});
+  const cm=new THREE.MeshStandardMaterial({color:0xffcc33, roughness:0.6});
+  for(let i=0;i<6;i++){
+    const a=i/6*Math.PI*2;
+    const petal=new THREE.Mesh(petalGeo, mat);
+    petal.scale.set(1,0.25,0.55);
+    petal.position.set(Math.cos(a)*0.095, 0.01, Math.sin(a)*0.095);
+    petal.rotation.y=-a;
+    g.add(petal);
+  }
+  const center=new THREE.Mesh(petalCenterGeo, cm);
+  center.scale.y=0.6; center.position.y=0.03;
+  g.add(center);
+  return g;
+}
+
+const pads=[];
+{
+  const rng=makeRng(2024);
+  let attempts=0;
+  while(pads.length<15 && attempts<300){
+    attempts++;
+    const th=rng()*Math.PI*2, scale=0.52+rng()*0.36;
+    const p=pondPoint(th, scale);
+    let ok=true;
+    for(const o of pads){ if(Math.hypot(p.x-o.x, p.y-o.z) < o.radius+0.72){ ok=false; break; } }
+    if(!ok) continue;
+    const radius=0.38+rng()*0.3;
+    const group=new THREE.Group();
+    const mat=new THREE.MeshStandardMaterial({
+      color:new THREE.Color(0x2f7a35).multiplyScalar(0.85+rng()*0.3).offsetHSL((rng()-0.5)*0.04,0,(rng()-0.5)*0.08),
+      roughness:0.65, side:THREE.DoubleSide
+    });
+    const mesh=new THREE.Mesh(makePadGeometry(radius, rng()*Math.PI*2), mat);
+    mesh.castShadow=true; mesh.receiveShadow=true;
+    group.add(mesh);
+    if(pads.length%3===0){
+      const flower=makeFlower(pads.length%6===0 ? 0xf2a8c0 : 0xfff0f5);
+      flower.position.set(0.08, 0.05, 0.04);
+      group.add(flower);
+    }
+    group.position.set(p.x, 0.11, p.y);
+    group.rotation.y=rng()*Math.PI*2;
+    scene.add(group);
+    pads.push({group, x:p.x, z:p.y, radius, phase:rng()*Math.PI*2});
+  }
+}
+
+{
+  const rng=makeRng(555);
+  const coneGeo=new THREE.ConeGeometry(0.035,0.45,6);
+  const tuftMat=new THREE.MeshStandardMaterial({color:0x4c7a35, roughness:1});
+  for(let i=0;i<26;i++){
+    const th=rng()*Math.PI*2, p=pondPoint(th, 1.18+rng()*0.5);
+    const group=new THREE.Group();
+    for(let j=0;j<5;j++){
+      const blade=new THREE.Mesh(coneGeo, tuftMat);
+      blade.position.set((rng()-0.5)*0.18, 0.18, (rng()-0.5)*0.18);
+      blade.rotation.set((rng()-0.5)*0.4, 0, (rng()-0.5)*0.4);
+      blade.scale.y=0.7+rng()*0.6;
+      group.add(blade);
+    }
+    group.position.set(p.x, 0, p.y);
+    scene.add(group);
+  }
+  const pebbleGeo=new THREE.SphereGeometry(1,10,8);
+  const pebbleMat=new THREE.MeshStandardMaterial({color:0x9b968c, roughness:0.95});
+  for(let i=0;i<28;i++){
+    const th=rng()*Math.PI*2, p=pondPoint(th, 1.12+rng()*0.33);
+    const s=0.08+rng()*0.09;
+    const m=new THREE.Mesh(pebbleGeo, pebbleMat);
+    m.position.set(p.x, s*0.35, p.y);
+    m.scale.set(s, s*0.6, s*0.8);
+    m.rotation.y=rng()*Math.PI*2;
+    m.castShadow=true;
+    scene.add(m);
+  }
+}
+
+const WHITE=new THREE.Color(0xf7f3e8);
+const CREAM=new THREE.Color(1.0,0.99,0.95);
+const ORANGE=new THREE.Color(0xf26a1b);
+const ORANGE_LIGHT=new THREE.Color(0xff9a3c);
+const BLACK=new THREE.Color(0x18181a);
+
+function koiVertexColor(t, phi, blobs, seed, out){
+  out.setRGB(0.965,0.95,0.91);
+  if(Math.cos(phi)<-0.45) out.lerp(CREAM, 0.55);
+  let best=Infinity, bestCol=null;
+  for(const b of blobs){
+    const dt=(t-b.ct)/b.rt;
+    const da=angDiff(phi,b.ca)/b.ra;
+    const dist=Math.hypot(dt,da);
+    if(dist<best){ best=dist; bestCol=b.color; }
+  }
+  if(bestCol && best<1.05){
+    const f=1-smooth01(0.55,1.05,best);
+    if(f>0) out.lerp(bestCol, f);
+  }
+  const m=Math.sin(t*34+phi*4+seed*12)*Math.sin(t*19-phi*2+seed*5);
+  if(m>0.88 && Math.cos(phi)>-0.2) out.lerp(ORANGE, 0.65);
+  return out;
+}
+
+function createKoiGeometry(length, maxR, blobs, seed){
+  const SEG=26, RAD=14;
+  const positions=[], colors=[], tArr=[], indices=[];
+  const tmp=new THREE.Color();
+  for(let i=0;i<=SEG;i++){
+    const t=i/SEG, x=length/2 - t*length;
+    let rFactor;
+    if(t<=0.30) rFactor=0.55+0.45*Math.sin((t/0.30)*(Math.PI/2));
+    else { const s=(t-0.30)/0.70; rFactor=Math.pow(1-s,0.65); }
+    const ry=maxR*rFactor, rz=maxR*rFactor*0.82;
+    for(let j=0;j<RAD;j++){
+      const phi=j/RAD*Math.PI*2;
+      positions.push(x, Math.cos(phi)*ry, Math.sin(phi)*rz);
+      tArr.push(t);
+      koiVertexColor(t,phi,blobs,seed,tmp);
+      colors.push(tmp.r,tmp.g,tmp.b);
+    }
+  }
+  for(let i=0;i<SEG;i++){
+    for(let j=0;j<RAD;j++){
+      const n=(j+1)%RAD;
+      const a=i*RAD+j, b=i*RAD+n, c=(i+1)*RAD+j, d=(i+1)*RAD+n;
+      indices.push(a,b,c, b,d,c);
+    }
+  }
+  const headIndex=positions.length/3;
+  positions.push(length/2+0.05,0,0); tArr.push(0);
+  koiVertexColor(0,0,blobs,seed,tmp); colors.push(tmp.r,tmp.g,tmp.b);
+  for(let j=0;j<RAD;j++) indices.push(headIndex,(j+1)%RAD,j);
+  const tailIndex=positions.length/3;
+  positions.push(-length/2-0.02,0,0); tArr.push(1);
+  koiVertexColor(1,Math.PI,blobs,seed,tmp); colors.push(tmp.r,tmp.g,tmp.b);
+  for(let j=0;j<RAD;j++) indices.push(tailIndex,j,(j+1)%RAD);
+
+  const geo=new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions,3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors,3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return {geometry:geo, base:new Float32Array(positions), tArr:new Float32Array(tArr)};
+}
+
+const tailGeo=(()=>{
+  const s=new THREE.Shape();
+  s.moveTo(0,0.05);
+  s.quadraticCurveTo(-0.20,0.30,-0.42,0.30);
+  s.quadraticCurveTo(-0.34,0.12,-0.38,0.0);
+  s.quadraticCurveTo(-0.34,-0.12,-0.42,-0.30);
+  s.quadraticCurveTo(-0.20,-0.30,0,-0.05);
+  s.lineTo(0,0.05);
+  return new THREE.ShapeGeometry(s,12);
+})();
+const pectGeo=(()=>{
+  const s=new THREE.Shape();
+  s.moveTo(0,0);
+  s.quadraticCurveTo(0.09,0.10,-0.03,0.20);
+  s.quadraticCurveTo(-0.13,0.13,-0.13,0.0);
+  s.quadraticCurveTo(-0.07,0.04,0,0);
+  return new THREE.ShapeGeometry(s,8);
+})();
+const eyeMat=new THREE.MeshStandardMaterial({color:0x0a0a0c, roughness:0.2});
+
+function createKoi(index){
+  const rng=makeRng(12345+index*991);
+  const length=1.05+rng()*0.65;
+  const maxR=0.13+rng()*0.05;
+  const seed=rng()*20;
+  const blobs=[];
+  const nb=5+Math.floor(rng()*3);
+  for(let i=0;i<nb;i++){
+    const r=rng();
+    const color = r<0.55 ? ORANGE : (r<0.85 ? ORANGE_LIGHT : BLACK);
+    blobs.push({ct:0.04+rng()*0.9, ca:rng()*Math.PI*2, rt:0.14+rng()*0.22, ra:0.55+rng()*0.75, color});
+  }
+  const made=createKoiGeometry(length,maxR,blobs,seed);
+  const group=new THREE.Group();
+  group.rotation.order='YXZ';
+  const body=new THREE.Mesh(made.geometry, new THREE.MeshStandardMaterial({vertexColors:true, roughness:0.42, metalness:0.05, side:THREE.DoubleSide}));
+  group.add(body);
+
+  const finColors=[ORANGE, WHITE, ORANGE_LIGHT, ORANGE];
+  const finMat=new THREE.MeshStandardMaterial({color:finColors[(rng()*finColors.length)|0], transparent:true, opacity:0.88, roughness:0.45, side:THREE.DoubleSide});
+  const tailFin=new THREE.Mesh(tailGeo, finMat);
+  const ts=length*0.85;
+  tailFin.scale.set(ts,ts,1);
+  group.add(tailFin);
+
+  const pectMat=new THREE.MeshStandardMaterial({color:finMat.color.clone(), transparent:true, opacity:0.85, roughness:0.5, side:THREE.DoubleSide});
+  const ps=maxR/0.16;
+  const pectA=new THREE.Mesh(pectGeo, pectMat);
+  pectA.scale.set(ps,ps,1);
+  pectA.position.set(length*0.30, -0.03, -maxR*0.55);
+  group.add(pectA);
+  const pectB=new THREE.Mesh(pectGeo, pectMat);
+  pectB.scale.set(ps,ps,1);
+  pectB.position.set(length*0.30, -0.03, maxR*0.55);
+  group.add(pectB);
+
+  const eyeGeo=new THREE.SphereGeometry(Math.max(0.024, maxR*0.19), 12, 10);
+  const eyeL=new THREE.Mesh(eyeGeo, eyeMat);
+  eyeL.position.set(length*0.40, maxR*0.25, -maxR*0.68);
+  const eyeR=new THREE.Mesh(eyeGeo, eyeMat);
+  eyeR.position.set(length*0.40, maxR*0.25, maxR*0.68);
+  group.add(eyeL, eyeR);
+
+  const th=rng()*Math.PI*2;
+  const p=pondPoint(th, 0.35+rng()*0.3);
+  const koi={
+    group, body, geometry:made.geometry, base:made.base, tArr:made.tArr,
+    length, maxR, tailFin, pectA, pectB, seed, blobs,
+    pos:new THREE.Vector3(p.x,-0.36,p.y),
+    heading:rng()*Math.PI*2,
+    baseSpeed:0.65+rng()*0.45,
+    speed:0.8, phase:rng()*10,
+    target:new THREE.Vector3(), targetTimer:0
+  };
+  pickKoiTarget(koi);
+  scene.add(group);
+  return koi;
+}
+function pickKoiTarget(koi){
+  const th=Math.random()*Math.PI*2;
+  const p=pondPoint(th, 0.55+Math.random()*0.28);
+  koi.target.set(p.x,-0.36,p.y);
+  koi.targetTimer=5+Math.random()*6;
+}
+
+const koi=[];
+for(let i=0;i<7;i++) koi.push(createKoi(i));
+
+function updateKoiSteering(k, dt, time){
+  k.targetTimer-=dt;
+  if(k.targetTimer<=0 || Math.hypot(k.pos.x-k.target.x, k.pos.z-k.target.z)<0.6) pickKoiTarget(k);
+
+  const fx=Math.cos(k.heading), fz=Math.sin(k.heading);
+  const tx=k.target.x-k.pos.x, tz=k.target.z-k.pos.z;
+  const tl=Math.hypot(tx,tz)||1;
+  let ax=0, az=0;
+
+  for(const o of koi){
+    if(o===k) continue;
+    const dx=k.pos.x-o.pos.x, dz=k.pos.z-o.pos.z;
+    const d=Math.hypot(dx,dz);
+    if(d<1.7 && d>0.001){
+      const s=(1.7-d)/1.7*2.4;
+      ax+=dx/d*s; az+=dz/d*s;
+    }
+  }
+  for(const pad of pads){
+    const dx=k.pos.x-pad.x, dz=k.pos.z-pad.z;
+    const range=pad.radius+0.55, d=Math.hypot(dx,dz);
+    if(d<range && d>0.001){
+      const s=(range-d)/range*2.0;
+      ax+=dx/d*s; az+=dz/d*s;
+    }
+  }
+  const e=Math.hypot(k.pos.x/RX, k.pos.z/RZ);
+  if(e>0.70){
+    const lp=Math.hypot(k.pos.x,k.pos.z)||1;
+    const s=(e-0.70)*5.0;
+    ax+=-k.pos.x/lp*s; az+=-k.pos.z/lp*s;
+  }
+  const avoidLen=Math.hypot(ax,az);
+  const wander=Math.sin(time*0.38+k.seed*19.0)*0.45 + Math.sin(time*0.17+k.seed*7.0)*0.25;
+  ax+=-fz*wander*0.35; az+=fx*wander*0.35;
+
+  let dx=fx*0.45 + tx/tl*1.0 + ax;
+  let dz=fz*0.45 + tz/tl*1.0 + az;
+  const dl=Math.hypot(dx,dz);
+  if(dl>0.0001){
+    dx/=dl; dz/=dl;
+    const desired=Math.atan2(dz,dx);
+    const diff=wrapAngle(desired-k.heading);
+    const maxTurn=1.5*dt + (avoidLen>0.8 ? 0.6*dt : 0);
+    k.heading+=clamp(diff,-maxTurn,maxTurn);
+  }
+  const speedTarget=k.baseSpeed*(1-0.25*Math.min(1,Math.abs(wrapAngle(Math.atan2(dz,dx)-k.heading))*0.9))*(avoidLen>0.5?1.18:1);
+  k.speed+=(speedTarget-k.speed)*Math.min(1,dt*2.5);
+  k.pos.x+=Math.cos(k.heading)*k.speed*dt;
+  k.pos.z+=Math.sin(k.heading)*k.speed*dt;
+  k.pos.y=-0.36+Math.sin(time*0.85+k.seed*11)*0.06;
+  k.phase+=dt*(3.5+k.speed*4.2);
+  k.group.position.copy(k.pos);
+  k.group.rotation.x=Math.sin(k.phase)*0.045;
+  k.group.rotation.y=-k.heading;
+}
+
+function updateKoiBody(k, time){
+  const attr=k.geometry.attributes.position;
+  const amp=0.055+k.speed*0.055;
+  for(let i=0;i<attr.count;i++){
+    const t=k.tArr[i];
+    const bx=k.base[i*3], by=k.base[i*3+1], bz=k.base[i*3+2];
+    const bend=amp*Math.pow(t,1.7)*Math.sin(k.phase-t*5.2)
+             + amp*0.35*Math.pow(t,2.6)*Math.sin(k.phase*1.6-t*9.0);
+    const yOff=0.018*Math.pow(t,2)*Math.sin(k.phase-t*5.2+1.2);
+    attr.setXYZ(i, bx, by+yOff, bz+bend);
+  }
+  attr.needsUpdate=true;
+  k.geometry.computeVertexNormals();
+
+  const tailBend=amp*Math.sin(k.phase-5.2)+amp*0.35*Math.sin(k.phase*1.6-9.0);
+  k.tailFin.position.set(-k.length/2-0.01, 0, tailBend);
+  k.tailFin.rotation.y=Math.cos(k.phase-5.2)*0.42;
+
+  k.pectA.rotation.x=-Math.PI/2 + Math.sin(time*3.1+k.phase*0.45)*0.32;
+  k.pectB.rotation.x= Math.PI/2 - Math.sin(time*3.1+k.phase*0.45+0.7)*0.32;
+}
+
+const clock=new THREE.Clock();
+renderer.setAnimationLoop(()=>{
+  const dt=Math.min(clock.getDelta(),0.05);
+  const time=clock.elapsedTime;
+  for(const k of koi){
+    updateKoiSteering(k,dt,time);
+    updateKoiBody(k,time);
+  }
+  for(let i=0;i<koi.length;i++) fishUniforms[i].copy(koi[i].pos);
+  fishUniforms[7].set(0,-100,0);
+  waterUniforms.uTime.value=time;
+  causticsUniforms.uTime.value=time;
+  for(const pad of pads){
+    pad.group.position.y=0.11+Math.sin(time*1.2+pad.phase)*0.015;
+    pad.group.rotation.x=Math.sin(time*0.7+pad.phase)*0.04;
+    pad.group.rotation.z=Math.cos(time*0.6+pad.phase)*0.04;
+  }
+  const ang=time*0.055;
+  const radius=13.8;
+  const height=9.2+Math.sin(time*0.07)*0.9;
+  camera.position.set(Math.cos(ang)*radius, height, Math.sin(ang)*radius);
+  camera.lookAt(0,-0.35,0);
+  renderer.render(scene,camera);
+});
+
+window.addEventListener('resize', ()=>{
+  camera.aspect=window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

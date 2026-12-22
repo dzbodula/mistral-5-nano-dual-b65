@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#e7ded0;}
+canvas{display:block;}
+</style>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+const MARBLE_RADIUS = 0.14;
+const UP = new THREE.Vector3(0, 1, 0);
+
+function smoothstep(x) {
+  x = THREE.MathUtils.clamp(x, 0, 1);
+  return x * x * (3 - 2 * x);
+}
+
+function makeWoodTexture(base) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = base;
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 90; i++) {
+    const y = Math.random() * 256;
+    ctx.strokeStyle = Math.random() > 0.5 ? 'rgba(255,220,170,0.18)' : 'rgba(90,55,25,0.20)';
+    ctx.lineWidth = 0.8 + Math.random() * 2.2;
+    ctx.beginPath();
+    ctx.moveTo(-10, y);
+    ctx.bezierCurveTo(70, y + Math.random() * 6 - 3, 170, y + Math.random() * 6 - 3, 266, y + Math.random() * 4 - 2);
+    ctx.stroke();
+  }
+  for (let i = 0; i < 4; i++) {
+    ctx.strokeStyle = 'rgba(90,55,25,0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.ellipse(Math.random() * 256, Math.random() * 256, 6 + Math.random() * 6, 3 + Math.random() * 3, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  return tex;
+}
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xe7ded0);
+scene.fog = new THREE.Fog(0xe7ded0, 28, 48);
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(11.8, 5.1, 0.6);
+camera.lookAt(0, 3.3, 0.6);
+
+const hemi = new THREE.HemisphereLight(0xfff2dd, 0x8a7a66, 0.95);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff0d8, 1.9);
+sun.position.set(9, 15, 7);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -10;
+sun.shadow.camera.right = 10;
+sun.shadow.camera.top = 10;
+sun.shadow.camera.bottom = -10;
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 35;
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+sun.target.position.set(0, 2, 0.5);
+scene.add(sun.target);
+const fill = new THREE.DirectionalLight(0xdde8ff, 0.35);
+fill.position.set(-8, 6, -7);
+scene.add(fill);
+
+const woodTex = makeWoodTexture('#b57e47');
+const woodTexDark = makeWoodTexture('#8d5f33');
+const plankMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.7, metalness: 0, side: THREE.DoubleSide });
+const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.75, metalness: 0 });
+const woodDarkMat = new THREE.MeshStandardMaterial({ map: woodTexDark, roughness: 0.8, metalness: 0 });
+
+function addBox(w, h, d, mat, x, y, z, parent) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  (parent || scene).add(mesh);
+  return mesh;
+}
+
+// Track path: zigzag, then transition, then spiral, then exit to lift.
+const trackPoints = [];
+const P = (x, y, z) => trackPoints.push(new THREE.Vector3(x, y, z));
+P(-3.4, 7.40, 0);
+P(-1.7, 7.13, 0);
+P(0, 6.85, 0);
+P(1.7, 6.58, 0);
+P(3.4, 6.30, 0);
+P(4.10, 6.13, -0.7);
+P(3.4, 5.95, -1.4);
+P(1.7, 5.68, -1.4);
+P(0, 5.40, -1.4);
+P(-1.7, 5.13, -1.4);
+P(-3.4, 4.85, -1.4);
+P(-4.10, 4.68, -0.7);
+P(-3.4, 4.50, 0);
+P(-1.7, 4.23, 0);
+P(0, 3.95, 0);
+P(1.7, 3.68, 0);
+P(3.4, 3.40, 0);
+P(3.95, 3.33, 0.7);
+P(3.20, 3.30, 1.45);
+P(2.0, 3.28, 1.8);
+const spiralCenter = new THREE.Vector3(0, 0, 1.8);
+const spiralRadius = 2.0;
+const spiralStartY = 3.28;
+const spiralEndY = 1.05;
+const spiralSegments = 36;
+for (let i = 1; i <= spiralSegments; i++) {
+  const a = (Math.PI * 2 * 2) * i / spiralSegments;
+  const y = spiralStartY + (spiralEndY - spiralStartY) * (i / spiralSegments);
+  P(spiralCenter.x + Math.cos(a) * spiralRadius, y, spiralCenter.z + Math.sin(a) * spiralRadius);
+}
+P(1.15, 0.93, 2.95);
+P(-0.60, 0.72, 3.60);
+P(-2.30, 0.53, 3.35);
+P(-3.80, 0.44, 2.20);
+P(-4.00, 0.43, 1.10);
+P(-3.85, 0.42, 0.0);
+
+const track = new THREE.CatmullRomCurve3(trackPoints, false, 'centripetal');
+track.arcLengthDivisions = 1000;
+const trackLength = track.getLength();
+
+function frameAtDistance(dist) {
+  const u = THREE.MathUtils.clamp(dist / trackLength, 0, 1);
+  const point = track.getPointAt(u);
+  const tangent = track.getTangentAt(u).normalize();
+  let side = new THREE.Vector3().crossVectors(tangent, UP);
+  if (side.lengthSq() < 1e-6) side.set(1, 0, 0); else side.normalize();
+  const normal = new THREE.Vector3().crossVectors(side, tangent).normalize();
+  return { u, point, tangent, side, normal };
+}
+function marblePosAtDistance(dist) {
+  const f = frameAtDistance(dist);
+  return f.point.clone().addScaledVector(f.normal, MARBLE_RADIUS * 0.86);
+}
+
+// Wooden plank following the curve.
+const SAMPLES = 800;
+const positions = [];
+const uvs = [];
+const indices = [];
+let cumulative = 0;
+let prevPoint = null;
+for (let i = 0; i <= SAMPLES; i++) {
+  const dist = (i / SAMPLES) * trackLength;
+  const f = frameAtDistance(dist);
+  if (prevPoint) cumulative += f.point.distanceTo(prevPoint);
+  prevPoint = f.point;
+  const topLeft = f.point.clone().addScaledVector(f.side, -0.30);
+  const topRight = f.point.clone().addScaledVector(f.side, 0.30);
+  const botLeft = topLeft.clone().addScaledVector(f.normal, -0.14);
+  const botRight = topRight.clone().addScaledVector(f.normal, -0.14);
+  positions.push(topLeft.x, topLeft.y, topLeft.z, topRight.x, topRight.y, topRight.z, botLeft.x, botLeft.y, botLeft.z, botRight.x, botRight.y, botRight.z);
+  uvs.push(cumulative / 1.1, 0, cumulative / 1.1, 1, cumulative / 1.1, 0, cumulative / 1.1, 1);
+}
+for (let i = 0; i < SAMPLES; i++) {
+  const b = i * 4, n = (i + 1) * 4;
+  indices.push(b, b + 1, n + 1, b, n + 1, n);
+  indices.push(b, n, n + 2, b, n + 2, b + 2);
+  indices.push(b + 1, b + 3, n + 3, b + 1, n + 3, n + 1);
+}
+const plankGeo = new THREE.BufferGeometry();
+plankGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+plankGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+plankGeo.setIndex(indices);
+plankGeo.computeVertexNormals();
+const plank = new THREE.Mesh(plankGeo, plankMat);
+plank.castShadow = true;
+plank.receiveShadow = true;
+scene.add(plank);
+
+// Two side rails.
+function buildRail(offset) {
+  const pts = [];
+  for (let d = 0; d < trackLength; d += 0.35) {
+    const f = frameAtDistance(d);
+    pts.push(f.point.clone().addScaledVector(f.side, offset).addScaledVector(f.normal, 0.04));
+  }
+  const fEnd = frameAtDistance(trackLength);
+  pts.push(fEnd.point.clone().addScaledVector(fEnd.side, offset).addScaledVector(fEnd.normal, 0.04));
+  const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal');
+  const mesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 700, 0.05, 10, false), woodDarkMat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+}
+buildRail(-0.17);
+buildRail(0.17);
+
+// Supports.
+for (let dist = 1.4; dist < trackLength - 1.0; dist += 1.9) {
+  const f = frameAtDistance(dist);
+  if (f.point.y < 0.75) continue;
+  const h = f.point.y - 0.12;
+  if (h < 0.3) continue;
+  addBox(0.14, h, 0.14, woodDarkMat, f.point.x, h / 2, f.point.z);
+  addBox(0.32, 0.07, 0.32, woodMat, f.point.x, 0.035, f.point.z);
+}
+
+// Ground.
+const groundTex = woodTex.clone();
+groundTex.needsUpdate = true;
+groundTex.repeat.set(5, 3);
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshStandardMaterial({ color: 0xd2cdb8, roughness: 1 }));
+floor.rotation.x = -Math.PI / 2;
+floor.position.y = -0.32;
+floor.receiveShadow = true;
+scene.add(floor);
+addBox(12.5, 0.3, 8.5, new THREE.MeshStandardMaterial({ map: groundTex, roughness: 0.8 }), 0, -0.15, 0.75);
+
+// Central spiral column.
+const column = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.20, 3.0, 20), woodDarkMat);
+column.position.set(0, 1.5, 1.8);
+column.castShadow = true;
+column.receiveShadow = true;
+scene.add(column);
+const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.08, 20), woodMat);
+cap.position.set(0, 3.04, 1.8);
+cap.castShadow = true;
+scene.add(cap);
+
+// Lift tower.
+addBox(0.14, 8.0, 0.14, woodDarkMat, -4.4, 4.0, 0.38);
+addBox(0.14, 8.0, 0.14, woodDarkMat, -4.4, 4.0, -0.38);
+addBox(0.18, 0.18, 1.0, woodMat, -4.4, 8.02, 0);
+addBox(0.4, 0.1, 0.4, woodDarkMat, -4.4, 0.05, 0.38);
+addBox(0.4, 0.1, 0.4, woodDarkMat, -4.4, 0.05, -0.38);
+for (const z of [0.38, -0.38]) {
+  const brace = addBox(0.1, 2.66, 0.1, woodDarkMat, -4.85, 1.25, z);
+  brace.rotation.z = -0.345;
+}
+addBox(1.5, 0.08, 0.55, woodMat, -3.85, 7.36, 0);
+addBox(1.5, 0.07, 0.06, woodDarkMat, -3.85, 7.44, 0.25);
+addBox(1.5, 0.07, 0.06, woodDarkMat, -3.85, 7.44, -0.25);
+
+// Lift car.
+const liftCar = new THREE.Group();
+scene.add(liftCar);
+addBox(0.56, 0.09, 0.56, woodMat, 0, -0.045, 0, liftCar);
+for (const sx of [-0.25, 0.25]) for (const sz of [-0.25, 0.25]) addBox(0.06, 0.55, 0.06, woodDarkMat, sx, 0.275, sz, liftCar);
+addBox(0.56, 0.06, 0.06, woodDarkMat, 0, 0.55, 0.25, liftCar);
+addBox(0.56, 0.06, 0.06, woodDarkMat, 0, 0.55, -0.25, liftCar);
+addBox(0.06, 0.06, 0.56, woodDarkMat, 0.25, 0.55, 0, liftCar);
+addBox(0.06, 0.06, 0.56, woodDarkMat, -0.25, 0.55, 0, liftCar);
+
+const cable = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 1, 10), new THREE.MeshStandardMaterial({ color: 0x4a4a4a, roughness: 0.4, metalness: 0.7 }));
+cable.castShadow = true;
+scene.add(cable);
+
+const lift = { y: 1.9, state: 'up', timer: 0, marble: null, bottom: 0.40, top: 7.40, speedUp: 1.35, speedDown: 1.6 };
+
+// Marbles.
+const marbles = [];
+function createMarble(color, d, v, state) {
+  const material = new THREE.MeshPhysicalMaterial({ color, roughness: 0.12, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.12 });
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(MARBLE_RADIUS, 32, 24), material);
+  mesh.castShadow = true;
+  scene.add(mesh);
+  const m = { mesh, color, d, v, state: state || 'run', animT: 0, fromPos: new THREE.Vector3(), toPos: new THREE.Vector3() };
+  if (m.state === 'run') mesh.position.copy(marblePosAtDistance(d));
+  marbles.push(m);
+  return m;
+}
+createMarble(0xd93a2e, 6, 2.0);
+createMarble(0x2e7fd9, 17, 2.0);
+createMarble(0x2fb457, 28, 2.0);
+createMarble(0xf2a41c, 39, 2.0);
+createMarble(0x8a4fd0, 50, 2.0);
+const liftedMarble = createMarble(0xf06aa8, 0, 0, 'lifted');
+liftedMarble.mesh.position.set(-4.4, lift.y + MARBLE_RADIUS, 0);
+lift.marble = liftedMarble;
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const elapsed = clock.elapsedTime;
+
+  const camAngle = elapsed * 0.09;
+  camera.position.set(Math.cos(camAngle) * 11.8, 5.1 + Math.sin(elapsed * 0.14) * 0.8, Math.sin(camAngle) * 11.8 + 0.6);
+  camera.lookAt(0, 3.3, 0.6);
+
+  // Boarding and delivery animations.
+  for (const m of marbles) {
+    if (m.state === 'boarding') {
+      m.animT += dt / 0.45;
+      m.mesh.position.lerpVectors(m.fromPos, m.toPos, smoothstep(m.animT));
+      if (m.animT >= 1) {
+        m.state = 'lifted';
+        if (lift.state === 'boarding') { lift.state = 'up'; lift.marble = m; }
+      }
+    } else if (m.state === 'deliver') {
+      m.animT += dt / 0.6;
+      m.mesh.position.lerpVectors(m.fromPos, m.toPos, smoothstep(m.animT));
+      if (m.animT >= 1) {
+        m.state = 'run';
+        m.d = 0;
+        m.v = 0.9;
+      }
+    }
+  }
+
+  // Lift state machine.
+  if (lift.state === 'up') {
+    lift.y += lift.speedUp * dt;
+    if (lift.y >= lift.top) { lift.y = lift.top; lift.state = 'dwellTop'; lift.timer = 0; }
+  } else if (lift.state === 'dwellTop') {
+    lift.timer += dt;
+    if (lift.timer >= 0.55 && lift.marble && lift.marble.state === 'lifted') {
+      const m = lift.marble;
+      m.state = 'deliver';
+      m.animT = 0;
+      m.fromPos = m.mesh.position.clone();
+      m.toPos = marblePosAtDistance(0);
+      lift.state = 'delivering';
+    } else if (lift.timer > 1.5) {
+      lift.state = 'down';
+    }
+  } else if (lift.state === 'delivering') {
+    if (lift.marble && lift.marble.state === 'run') { lift.marble = null; lift.state = 'down'; }
+  } else if (lift.state === 'down') {
+    lift.y -= lift.speedDown * dt;
+    if (lift.y <= lift.bottom) { lift.y = lift.bottom; lift.state = 'bottomWait'; lift.timer = 0; }
+  } else if (lift.state === 'bottomWait') {
+    lift.timer += dt;
+    if (lift.timer >= 0.35) {
+      const waiting = marbles.filter(m => m.state === 'run' && m.d >= trackLength - 0.001).sort((a, b) => b.d - a.d)[0];
+      if (waiting) {
+        waiting.state = 'boarding';
+        waiting.animT = 0;
+        waiting.fromPos = waiting.mesh.position.clone();
+        waiting.toPos = new THREE.Vector3(-4.4, lift.y + MARBLE_RADIUS, 0);
+        lift.marble = waiting;
+        lift.state = 'boarding';
+      }
+    }
+  }
+
+  // Rolling physics along the track: acceleration follows the local slope.
+  const runMarbles = marbles.filter(m => m.state === 'run').sort((a, b) => b.d - a.d);
+  const blockers = marbles.filter(m => m.state === 'run' || m.state === 'boarding').sort((a, b) => b.d - a.d);
+  for (const m of runMarbles) {
+    const blockerIdx = blockers.indexOf(m);
+    const ahead = blockerIdx > 0 ? blockers[blockerIdx - 1] : null;
+    const f = frameAtDistance(m.d);
+    let accel = 7.0 * (-f.tangent.y) - 0.35 * m.v;
+    accel = THREE.MathUtils.clamp(accel, -4, 4);
+    let newV = Math.max(0, m.v + accel * dt);
+    let newD = m.d + newV * dt;
+    if (newD > trackLength) { newD = trackLength; newV = 0; }
+    if (ahead) {
+      const maxD = ahead.d - 0.55;
+      if (newD > maxD) {
+        newD = Math.max(m.d, maxD);
+        newV = (newD === m.d) ? 0 : (ahead.state === 'run' ? ahead.v : 0);
+      }
+    }
+    const deltaD = newD - m.d;
+    m.d = newD;
+    m.v = newV;
+    const f2 = frameAtDistance(m.d);
+    m.mesh.position.copy(f2.point).addScaledVector(f2.normal, MARBLE_RADIUS * 0.86);
+    if (deltaD > 0.000001) {
+      const axis = new THREE.Vector3().crossVectors(f2.normal, f2.tangent).normalize();
+      m.mesh.rotateOnWorldAxis(axis, deltaD / MARBLE_RADIUS);
+    }
+  }
+
+  for (const m of marbles) {
+    if (m.state === 'lifted') m.mesh.position.set(-4.4, lift.y + MARBLE_RADIUS, 0);
+  }
+  liftCar.position.set(-4.4, lift.y, 0);
+  const cableBottom = lift.y + 0.55;
+  const cableHeight = Math.max(0.1, 8.0 - cableBottom);
+  cable.scale.set(1, cableHeight, 1);
+  cable.position.set(-4.4, cableBottom + cableHeight / 2, 0);
+
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
