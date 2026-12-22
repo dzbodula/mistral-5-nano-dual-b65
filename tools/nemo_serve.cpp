@@ -141,7 +141,7 @@ struct Server {
         ojson tools = b.contains("tools") ? b["tools"] : ojson();
         // tool_choice none: the tools stay in the prompt (so the conversation so far is not read again) but no call can start
         const bool no_calls = !tools.is_array() || tools.empty() || (b.contains("tool_choice") && b["tool_choice"].is_string() && b["tool_choice"].get<std::string>() == "none");
-        const std::string effort = b.contains("reasoning_effort") && b["reasoning_effort"].is_string() ? b["reasoning_effort"].get<std::string>() : "high";
+        const std::string effort = b.contains("reasoning_effort") && b["reasoning_effort"].is_string() ? b["reasoning_effort"].get<std::string>() : std::getenv("M5_EFFORT") ? std::getenv("M5_EFFORT") : "high";
         ojson schema;
         if (b.contains("response_format") && b["response_format"].is_object()) {
             const auto& rf = b["response_format"];
@@ -186,6 +186,26 @@ struct Server {
         g.max_tokens = max_tokens_of(b, int(g.prompt.size()), ctx);
         g.stop_tokens = {tok->eos()};
         if (no_calls) g.ban_token = tok->special_id("[TOOL_CALLS]");
+        else if (!std::getenv("M5_NO_GUARD")) {
+            std::map<std::string, nemo::ToolSpec> specs;
+            for (const auto& t : tools) {
+                if (!t.is_object() || !t.contains("function") || !t["function"].is_object()) continue;
+                const auto& f = t["function"];
+                nemo::ToolSpec s;
+                if (f.contains("parameters") && f["parameters"].is_object()) {
+                    const auto& p = f["parameters"];
+                    const bool open = p.contains("additionalProperties") && !(p["additionalProperties"].is_boolean() && !p["additionalProperties"].get<bool>());
+                    if (!open && p.contains("properties") && p["properties"].is_object() && !p["properties"].empty()) {
+                        s.any_key = false;
+                        for (const auto& [k, v] : p["properties"].items()) s.keys.push_back(k);
+                    }
+                    if (p.contains("required") && p["required"].is_array())
+                        for (const auto& q : p["required"]) if (q.is_string()) s.required.push_back(q.get<std::string>());
+                }
+                specs[f.value("name", "")] = std::move(s);
+            }
+            g.guard = std::make_shared<nemo::ToolGuard>(*tok, std::move(specs));
+        }
         {  // end of the system prompt + tools: subagents sharing them fork from a checkpoint there
             const int32_t ms = tok->special_id("[MODEL_SETTINGS]"), inst = tok->special_id("[INST]");
             for (size_t i = 0; i < g.prompt.size(); ++i)

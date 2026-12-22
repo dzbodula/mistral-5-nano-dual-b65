@@ -1188,6 +1188,23 @@ bool Scheduler::step_tp() {
         eng_.tp_ban(r.g.ban_token);
         const bool sampled = r.g.sample.temperature > 0.f && !std::getenv("NEMO_TP_SPEC_ALWAYS");
         std::vector<float> logits;
+        // Every token picked here is one that is given out, in order, so the guard can follow along.
+        auto guarded = [&](std::vector<std::pair<int32_t, float>>& c, int32_t greedy) {
+            ToolGuard* gd = r.g.guard.get();
+            if (!gd) return pick_from(r, c, greedy);
+            if (gd->active()) {
+                auto all = c;
+                if (gd->filter(c)) {
+                    const auto rng = r.rng;
+                    const int32_t free_choice = pick_from(r, all, greedy);
+                    r.rng = rng;
+                    if (!gd->allows(free_choice)) std::fprintf(stderr, "[guard] kept a tool call well formed\n");
+                }
+            }
+            const int32_t t = pick_from(r, c, greedy);
+            gd->push(t);
+            return t;
+        };
         int32_t cur = eng_.prefill(cached ? std::vector<int32_t>(r.g.prompt.begin() + cached, r.g.prompt.end()) : r.g.prompt, sampled ? &logits : nullptr);
         eng_.tp_between({});
         if (cur < 0) { finish_tp("cancelled"); return true; }
@@ -1198,7 +1215,7 @@ bool Scheduler::step_tp() {
             std::vector<std::pair<int32_t, float>> c;
             for (size_t i = 0; i < logits.size(); ++i)
                 if (logits[i] >= thr) c.push_back({int32_t(i), logits[i]});
-            cur = pick_from(r, c, cur);
+            cur = guarded(c, cur);
         }
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1222,7 +1239,7 @@ bool Scheduler::step_tp() {
         if (emit_one(cur)) { eng_.tp_end(0); return true; }
 
         const bool use_spec = use_mtp_ && (!sampled || eng_.can_sample_spec());
-        const auto pick = [&](std::vector<std::pair<int32_t, float>>& c, int32_t greedy) { return pick_from(r, c, greedy); };
+        const auto pick = [&](std::vector<std::pair<int32_t, float>>& c, int32_t greedy) { return guarded(c, greedy); };
         while (hold(false)) {
             if (eng_.pos() + 16 >= eng_.options().ctx) { finish_tp("length"); return true; }
             const double t_step = now_ms();

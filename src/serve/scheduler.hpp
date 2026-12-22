@@ -29,12 +29,16 @@
 
 #include "engine/engine.hpp"
 #include "serve/prefix_cache.hpp"
+#include "serve/tool_guard.hpp"
+#include "tokenizer/tekken.hpp"
 #include "serve/voice_watch.hpp"
 #include "vision/image.hpp"
 
 namespace nemo {
 
 class Engine;
+
+using ToolGuard = ToolGuardT<TekkenTokenizer>;
 
 struct GenResult {
     std::string finish;  // "stop", "length", "cancelled", "error: ..."
@@ -62,6 +66,7 @@ struct GenRequest {
     int max_tokens = 256;
     std::vector<int32_t> stop_tokens;  // generation ends on any of these (not passed to on_token)
     int32_t ban_token = -1;            // never generated (tool calls while tools are off)
+    std::shared_ptr<ToolGuard> guard;  // keeps tool calls well formed (two-card engine, sampled answers)
     int priority = 0;                  // higher is scheduled first and preempted last
     int prefix_hint = 0;               // end of a prefix other requests likely share (system prompt + tools): checkpoint there
     std::function<void(int32_t)> on_token;          // scheduler thread
