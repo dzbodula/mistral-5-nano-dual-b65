@@ -1139,6 +1139,11 @@ void Scheduler::finish(Req& r, const std::string& why) {
 bool Scheduler::step_tp() {
     pull_new();
     if (waiting_.empty()) return false;
+    if (!o_.voice_url.empty() && !voice_) voice_ = std::make_unique<VoiceWatch>(o_.voice_url, 25);
+    if (voice_) voice_->active(true);
+    voice_held_ms_ = 0;
+    int cached = 0;
+    double step_ms = 10.0;
     Req* rp = waiting_.front();
     waiting_.erase(waiting_.begin());
     Req& r = *rp;
@@ -1146,15 +1151,28 @@ bool Scheduler::step_tp() {
         pull_new();
         return r.cancelled;
     };
+    // While the voice speaks: let through voice_share of the time, one step at a time. False if the request was cancelled meanwhile.
+    auto hold = [&](bool all) {
+        if (!voice_ || !voice_->busy()) return !is_cancelled();
+        const double t0 = now_ms(), cap = !all && o_.voice_share > 0 ? step_ms * (1.0 / o_.voice_share - 1.0) : o_.voice_max_s * 1e3;
+        bool alive = true;
+        while (voice_->busy() && now_ms() - t0 < cap && (alive = !is_cancelled())) std::this_thread::sleep_for(std::chrono::microseconds(500));
+        voice_held_ms_ += now_ms() - t0;
+        return alive;
+    };
     auto finish_tp = [&](const std::string& why) {
         const double t = now_ms();
         GenResult res;
         res.finish = why;
         res.prompt_tokens = int(r.g.prompt.size());
         res.completion_tokens = r.generated;
-        res.cached_tokens = 0;
+        res.cached_tokens = cached;
         res.ttft_ms = r.t_first > 0 ? (r.t_first - r.t_submit) : (t - r.t_submit);
         res.decode_ms = (r.t_first > 0 && r.t_last > r.t_first) ? (r.t_last - r.t_first) : 0.0;
+        if (voice_) {
+            voice_->active(false);
+            if (voice_held_ms_ > 0) std::fprintf(stderr, "[voice] held back %.1f s for speech\n", voice_held_ms_ * 1e-3);
+        }
         if (r.g.on_done) r.g.on_done(res);
         for (size_t i = 0; i < live_.size(); ++i) if (live_[i].get() == &r) { live_.erase(live_.begin() + long(i)); break; }
     };
@@ -1164,10 +1182,13 @@ bool Scheduler::step_tp() {
         return true;
     }
     try {
-        eng_.reset();
+        cached = std::getenv("M5_NO_REUSE") ? (eng_.reset(), 0) : eng_.tp_begin(r.g.prompt, r.g.prefix_hint);
+        eng_.tp_between([&] { return hold(true); });
         const bool sampled = r.g.sample.temperature > 0.f && !std::getenv("NEMO_TP_SPEC_ALWAYS");
         std::vector<float> logits;
-        int32_t cur = eng_.prefill(r.g.prompt, sampled ? &logits : nullptr);
+        int32_t cur = eng_.prefill(cached ? std::vector<int32_t>(r.g.prompt.begin() + cached, r.g.prompt.end()) : r.g.prompt, sampled ? &logits : nullptr);
+        eng_.tp_between({});
+        if (cur < 0) { finish_tp("cancelled"); return true; }
         if (sampled && !logits.empty()) {
             const float T = r.g.sample.temperature;
             const float mx = *std::max_element(logits.begin(), logits.end());
@@ -1181,7 +1202,7 @@ bool Scheduler::step_tp() {
             std::lock_guard<std::mutex> lk(mu_);
             ++st_.requests;
             st_.prompt_tokens += int64_t(r.g.prompt.size());
-            st_.prefill_tokens += int64_t(r.g.prompt.size());
+            st_.prefill_tokens += int64_t(r.g.prompt.size()) - cached;
         }
         auto emit_one = [&](int32_t tok) -> bool {
             const bool stop = std::find(r.g.stop_tokens.begin(), r.g.stop_tokens.end(), tok) != r.g.stop_tokens.end();
@@ -1196,12 +1217,13 @@ bool Scheduler::step_tp() {
             if (r.generated >= r.g.max_tokens) { finish_tp("length"); return true; }
             return false;
         };
-        if (emit_one(cur)) return true;
+        if (emit_one(cur)) { eng_.tp_end(0); return true; }
 
         const bool use_spec = use_mtp_ && (!sampled || eng_.can_sample_spec());
         const auto pick = [&](std::vector<std::pair<int32_t, float>>& c, int32_t greedy) { return pick_from(r, c, greedy); };
-        while (!is_cancelled()) {
+        while (hold(false)) {
             if (eng_.pos() + 16 >= eng_.options().ctx) { finish_tp("length"); return true; }
+            const double t_step = now_ms();
             if (use_spec) {
                 const auto sp0 = eng_.spec_stats();
                 const auto toks = sampled ? eng_.spec_round_sampled(cur, r.g.sample.temperature, r.g.sample.min_p, pick) : eng_.spec_round(cur);
@@ -1214,9 +1236,12 @@ bool Scheduler::step_tp() {
                     st_.spec_drafted += (sp1.drafted - sp0.drafted);
                     st_.spec_accepted += (sp1.accepted - sp0.accepted);
                 }
-                for (int32_t tok : toks) {
-                    if (emit_one(tok)) return true;
-                }
+                step_ms = now_ms() - t_step;
+                for (size_t i = 0; i < toks.size(); ++i)
+                    if (emit_one(toks[i])) {
+                        eng_.tp_end(std::max(0, int(toks.size()) - 2 - int(i)));
+                        return true;
+                    }
                 cur = toks.back();
             } else {
                 cur = eng_.step(cur, sampled ? &logits : nullptr);
@@ -1234,11 +1259,15 @@ bool Scheduler::step_tp() {
                     st_.decode_rounds += 1;
                     st_.decode_tokens += 1;
                 }
-                if (emit_one(cur)) return true;
+                step_ms = now_ms() - t_step;
+                if (emit_one(cur)) { eng_.tp_end(0); return true; }
             }
         }
         finish_tp("cancelled");
+        eng_.tp_end(0);
     } catch (const std::exception& e) {
+        eng_.tp_between({});
+        eng_.reset();
         finish_tp(std::string("error: ") + e.what());
     }
     return true;

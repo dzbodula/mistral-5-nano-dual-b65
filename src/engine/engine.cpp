@@ -2723,6 +2723,13 @@ const SpecStats& Engine::spec_stats() const {
     return tp_ ? tp_->spec_stats() : spec_;
 }
 
+int Engine::tp_begin(const std::vector<int32_t>& prompt, int hint) { return pos_ = tp_->begin(prompt, hint); }
+void Engine::tp_end(int drop) {
+    tp_->end(drop);
+    pos_ = tp_->pos();
+}
+void Engine::tp_between(std::function<bool()> f) { tp_->set_between(std::move(f)); }
+
 bool Engine::can_sample_spec() const { return tp_ && tp_->can_sample_spec(); }
 
 std::vector<int32_t> Engine::spec_round_sampled(int32_t tn, float temperature, float pfloor, const std::function<int32_t(std::vector<std::pair<int32_t, float>>&, int32_t)>& pick) {

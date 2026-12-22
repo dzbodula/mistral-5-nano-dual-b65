@@ -45,8 +45,14 @@ public:
     void forward_rows(const std::vector<int32_t>& toks, std::vector<float>& all);
     // The same through the prompt-reading path: toks[0..n-2] as one chunk (at most 512), logits of every row; toks[n-1] is the next token.
     void forward_wide(const std::vector<int32_t>& toks, std::vector<float>& all);
-    // Called between the chunks of a long prompt (e.g. to wait for another program that needs the cards); return false to stop reading in chunks.
+    // Called before every step of prompt reading (e.g. to wait for another program that needs the cards); return false to give up: prefill then
+    // returns -1 and what was read so far stays usable.
     void set_between(std::function<bool()> f);
+    // Conversation reuse. begin() replaces reset() for a new prompt: keeps the longest part of the last conversation the prompt starts with
+    // (down to a saved state) and returns its length; prefill() then takes the rest. hint: end of a prefix other prompts likely share (a state
+    // is saved there). end() saves the state after an answer; drop: tokens of the last round after the end of the answer.
+    int begin(const std::vector<int32_t>& prompt, int hint = 0);
+    void end(int drop = 0);
     int set_wide_min(int rows);  // prompts of fewer rows use the small steps; returns the old value
     void screen_report() const;  // two-pass output head against the full W8 head, over the forward_rows calls so far
     void depth_report() const;   // time per draft step and per verify size

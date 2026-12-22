@@ -66,7 +66,7 @@ nemo_sycl_exe(nemo_launchbench tools/nemo_launchbench.cpp)
 nemo_sycl_exe(nemo_hostsync tools/nemo_hostsync.cpp)
 nemo_sycl_exe(nemo_tpsync tools/nemo_tpsync.cpp)
 # Engine + scheduler (SYCL), shared by nemo_run, nemo_loadtest and nemo_serve.
-add_library(nemo_engine STATIC src/engine/engine.cpp src/engine/tp_engine.cpp src/serve/scheduler.cpp src/serve/prefix_cache.cpp)
+add_library(nemo_engine STATIC src/engine/engine.cpp src/engine/tp_engine.cpp src/serve/scheduler.cpp src/serve/voice_watch.cpp src/serve/prefix_cache.cpp)
 target_include_directories(nemo_engine PUBLIC src)
 target_link_libraries(nemo_engine PUBLIC nemo_device)
 target_compile_options(nemo_engine PRIVATE ${NEMO_SYCL_FLAGS})

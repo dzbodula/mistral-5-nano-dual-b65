@@ -116,6 +116,10 @@ public:
     // for per-row candidates (spec_candidates). spec_commit(acc, next) keeps tn + acc drafts:
     // GDP rollback, MTP KV fill, carry, position.
     bool is_tp() const { return tp_ != nullptr; }
+    // Two-card engine: conversation reuse and the hook between prompt chunks (see TpEngine)
+    int tp_begin(const std::vector<int32_t>& prompt, int hint);
+    void tp_end(int drop);
+    void tp_between(std::function<bool()> f);
     bool mtp_enabled() const { return tp_ ? (opt_.mtp > 0) : (mtp_ != nullptr); }
     struct SpecProposal {
         std::vector<int32_t> drafts;  // D tokens

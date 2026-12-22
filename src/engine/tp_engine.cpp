@@ -404,6 +404,16 @@ struct TpEngine::Impl {
     int wide_min = 24;            // fewer rows than this go through the small steps
     std::function<bool()> between;  // called between chunks; false stops reading
     void flush_gdp();
+    // Saved recurrent states along the current conversation, in pinned host memory (the attention cache itself is kept by position)
+    struct Ckpt { int pos; int slot; };
+    static constexpr int kCkpts = 16;
+    std::vector<Ckpt> ckpts;            // ascending positions, all on the path hist[0 .. pos)
+    std::vector<std::array<float*, 2>> ck_mem;
+    std::vector<int> ck_free;
+    std::vector<int> cuts;              // positions of the prompt where a state is wanted
+    int ck_timeouts = 0;
+    void save_ckpt();
+    void drop_ckpts(int after);         // forget the states at positions > after
     int submit_wide(int g, const int32_t* toks, int M, int base, int seq, std::vector<std::pair<const char*, sycl::event>>* evs);
     void profile_add(std::vector<std::pair<const char*, sycl::event>>& evs);
     int32_t* un_host = nullptr;  // profile only: unique experts per block of the last step
@@ -1022,6 +1032,8 @@ const SpecStats& TpEngine::spec_stats() const { return p_->spec; }
 
 void TpEngine::reset() {
     Impl& m = *p_;
+    m.drop_ckpts(-1);
+    m.cuts.clear();
     m.pos = 0;
     m.pend_p0 = 0;
     m.pend_m = 0;
@@ -1713,6 +1725,99 @@ void TpEngine::Impl::flush_gdp() {
     gdp_pending = 0;
 }
 
+void TpEngine::Impl::drop_ckpts(int after) {
+    while (!ckpts.empty() && ckpts.back().pos > after) {
+        ck_free.push_back(ckpts.back().slot);
+        ckpts.pop_back();
+    }
+}
+
+// Copies the recurrent state at pos to host memory (queued behind the work that produces it; nothing waits). The state must be flushed.
+void TpEngine::Impl::save_ckpt() {
+    if (gdp_pending || pos <= 0 || (!ckpts.empty() && ckpts.back().pos >= pos)) return;
+    constexpr size_t nx = size_t(3) * GL::kConvChannels, nl = GL::kStateFloats + nx;
+    if (ck_free.empty() && int(ck_mem.size()) < kCkpts) {
+        std::array<float*, 2> h{};
+        for (int g = 0; g < 2; ++g) {
+            size_t n = 0;
+            for (auto& bk : blk[g]) n += bk->gdp_state ? nl : 0;
+            h[size_t(g)] = dv[g].host<float>(n);
+        }
+        ck_free.push_back(int(ck_mem.size()));
+        ck_mem.push_back(h);
+    }
+    if (ck_free.empty()) {  // all in use: give up the one closest to its neighbours, never the newest two
+        size_t best = 0;
+        int gap = 1 << 30;
+        for (size_t i = 0; i + 2 < ckpts.size(); ++i) {
+            const int d = ckpts[i + 1].pos - (i ? ckpts[i - 1].pos : 0);
+            if (d < gap) gap = d, best = i;
+        }
+        ck_free.push_back(ckpts[best].slot);
+        ckpts.erase(ckpts.begin() + long(best));
+    }
+    const int slot = ck_free.back();
+    ck_free.pop_back();
+    for (int g = 0; g < 2; ++g) {
+        float* h = ck_mem[size_t(slot)][size_t(g)];
+        for (auto& bk : blk[g])
+            if (bk->gdp_state) {
+                dv[g].q->memcpy(h, bk->gdp_state, GL::kStateFloats * 4);
+                dv[g].q->memcpy(h + GL::kStateFloats, bk->gdp_xlog, nx * 4);
+                h += nl;
+            }
+    }
+    ckpts.push_back({pos, slot});
+}
+
+int TpEngine::begin(const std::vector<int32_t>& prompt, int hint) {
+    Impl& m = *p_;
+    int L = 0;
+    const int lim = int(std::min({m.hist.size(), size_t(m.pos), prompt.size() - 1}));
+    while (L < lim && m.hist[size_t(L)] == prompt[size_t(L)]) ++L;
+    const bool ok = m5_fast() && int(m.hist.size()) == m.pos && m.timeouts == m.ck_timeouts;
+    m.drop_ckpts(ok ? L : -1);
+    m.ck_timeouts = m.timeouts;
+    const std::vector<int> cuts{std::min(hint, L), std::max(hint, L)};
+    if (m.ckpts.empty()) {
+        reset();
+    } else {
+        const auto ck = m.ckpts.back();
+        constexpr size_t nx = size_t(3) * GL::kConvChannels, nl = GL::kStateFloats + nx;
+        for (int g = 0; g < 2; ++g) {
+            const float* h = m.ck_mem[size_t(ck.slot)][size_t(g)];
+            for (auto& bk : m.blk[g])
+                if (bk->gdp_state) {
+                    m.dv[g].q->memcpy(bk->gdp_state, h, GL::kStateFloats * 4);
+                    m.dv[g].q->memcpy(bk->gdp_xlog, h + GL::kStateFloats, nx * 4);
+                    h += nl;
+                }
+        }
+        m.pos = ck.pos;
+        m.hist.resize(size_t(ck.pos));
+        m.pend_p0 = m.pend_m = m.gdp_pending = 0;
+        m.pend_tok.clear();
+        m.spec = {};
+    }
+    m.cuts = cuts;
+    return m.pos;
+}
+
+void TpEngine::end(int drop) {
+    Impl& m = *p_;
+    if (!m5_fast() || !m.blk[0][0] || m.timeouts != m.ck_timeouts) return;
+    if (drop > 0 && drop < m.gdp_pending) {
+        m.pos -= drop;
+        m.gdp_pending -= drop;
+        m.hist.resize(size_t(m.pos));
+        m.pend_m = 0;
+        m.pend_tok.clear();
+    }
+    if (m.pos - (m.ckpts.empty() ? 0 : m.ckpts.back().pos) < 32) return;
+    m.flush_gdp();
+    m.save_ckpt();
+}
+
 // M prompt rows at positions base.. through the trunk, plus the drafter's cache rows for them (toks[M] must be the next token).
 // The same steps as submit_mt's fused path; no output head. Returns the number of all-reduces.
 int TpEngine::Impl::submit_wide(int g, const int32_t* toks, int M, int base, int seq, std::vector<std::pair<const char*, sycl::event>>* evs) {
@@ -1887,8 +1992,13 @@ int32_t TpEngine::prefill(const std::vector<int32_t>& toks, std::vector<float>* 
         sycl::event done[2][2];
         std::vector<std::pair<const char*, sycl::event>> evs;
         for (int c = 0; int(toks.size() - 1 - off) >= m.wide_min; ++c) {
-            if (m.between && !m.between()) break;
-            const int M = int(std::min<size_t>(size_t(m.wb[0].P), toks.size() - 1 - off));
+            if (m.between && !m.between()) {
+                for (int g = 0; g < 2; ++g) m.dv[g].q->wait();
+                return -1;
+            }
+            int M = int(std::min<size_t>(size_t(m.wb[0].P), toks.size() - 1 - off));
+            for (int cut : m.cuts)
+                if (cut - m.pos >= m.wide_min && cut < m.pos + M) M = cut - m.pos;
             for (int g = 0; g < 2; ++g) m.dv[g].kvseq.ensure(m.dv[g].kv, m.pos + M);
             int n = 0;
             for (int g = 0; g < 2; ++g) {
@@ -1901,7 +2011,9 @@ int32_t TpEngine::prefill(const std::vector<int32_t>& toks, std::vector<float>* 
             for (int i = 0; i < M; ++i) m.hist.push_back(toks[off + size_t(i)]);
             m.pos += M;
             off += size_t(M);
+            if (std::find(m.cuts.begin(), m.cuts.end(), m.pos) != m.cuts.end() || m.pos - (m.ckpts.empty() ? 0 : m.ckpts.back().pos) >= 4096) m.save_ckpt();
         }
+        if (m.pos - (m.ckpts.empty() ? 0 : m.ckpts.back().pos) >= 64) m.save_ckpt();  // the prompt but for its last token: the next turn starts here at the latest
         for (int g = 0; g < 2; ++g) m.dv[g].q->wait();
         if (*m.err_host) {
             *m.err_host = 0;

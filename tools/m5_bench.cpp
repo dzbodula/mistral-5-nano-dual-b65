@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     std::string model, jobs, out, score, ref_write, ref_read;
     int score_m = 4, samp_n = 0;
     bool score_wide = false, both = false;
-    std::string wide_check;
+    std::string wide_check, reuse_check;
     float samp_t = 1.f;
     nemo::EngineOptions opt;
     opt.tp = true;
@@ -39,6 +39,7 @@ int main(int argc, char** argv) {
         else if (a == "--score") score = next();
         else if (a == "--score-m") score_m = std::stoi(next());
         else if (a == "--wide-check") wide_check = next();
+        else if (a == "--reuse-check") reuse_check = next();
         else if (a == "--both") both = true;
         else if (a == "--score-wide") score_wide = true, score_m = 512;
         else if (a == "--ref-write") ref_write = next();
@@ -76,6 +77,42 @@ int main(int argc, char** argv) {
         nemo::TpEngine eng(qp, model, opt);
         std::printf("ready coverage %.3f\n", eng.coverage());
         std::fflush(stdout);
+
+        if (!reuse_check.empty()) {  // two turns: the second prompt read fresh against continued from the first turn
+            std::ifstream f(reuse_check);
+            std::string line;
+            while (std::getline(f, line)) {
+                std::istringstream is(line); std::string name; is >> name; std::vector<int32_t> ids; for (int32_t t; is >> t;) ids.push_back(t);
+                const size_t cut = ids.size() * 3 / 5;
+                const std::vector<int32_t> p1(ids.begin(), ids.begin() + long(cut));
+                for (int kind = 0; kind < 3; ++kind) {  // 0: the answer stays in the history; 1: it is left out; 2: the history changes in the middle
+                    eng.begin(ids.size() > 40 ? std::vector<int32_t>(ids.rbegin(), ids.rend()) : ids);  // something unrelated first
+                    eng.begin(p1);
+                    std::vector<int32_t> gen{eng.prefill(p1)}, last;
+                    while (gen.size() < 40) { last = eng.spec_round(gen.back()); gen.insert(gen.end(), last.begin(), last.end()); }
+                    gen.resize(gen.size() - last.size() + 1);  // the answer ends with the first token of the last round
+                    eng.end(std::max(0, int(last.size()) - 2));
+                    std::vector<int32_t> p2 = p1;
+                    if (kind == 0) p2.insert(p2.end(), gen.begin(), gen.end());
+                    if (kind == 2) p2[cut / 2] = p2[cut / 2] == 1000 ? 1001 : 1000;
+                    p2.insert(p2.end(), ids.begin() + long(cut), ids.end());
+                    std::vector<float> A, B;
+                    const double t0 = now_s();
+                    const int c = eng.begin(p2);
+                    eng.prefill(std::vector<int32_t>(p2.begin() + c, p2.end()), &B);
+                    const double t1 = now_s();
+                    eng.reset();
+                    eng.prefill(p2, &A);
+                    const double t2 = now_s();
+                    const float ma = *std::max_element(A.begin(), A.end()), mb = *std::max_element(B.begin(), B.end());
+                    double Za = 0, Zb = 0, kl = 0; for (size_t i = 0; i < A.size(); ++i) Za += std::exp(double(A[i] - ma)), Zb += std::exp(double(B[i] - mb));
+                    for (size_t i = 0; i < A.size(); ++i) { const double la = A[i] - ma - std::log(Za), lb = B[i] - mb - std::log(Zb); if (la > -27.0) kl += std::exp(la) * (la - lb); }
+                    std::printf("REUSE %-10s kind %d: prompt %zu (first turn %zu + answer %zu), kept %d, %.0f ms against %.0f ms fresh, KL %.5f, same next token %s\n", name.c_str(), kind, p2.size(), cut, gen.size(), c,
+                                (t1 - t0) * 1e3, (t2 - t1) * 1e3, kl, std::max_element(A.begin(), A.end()) - A.begin() == std::max_element(B.begin(), B.end()) - B.begin() ? "yes" : "NO");
+                    std::fflush(stdout);
+                }
+            }
+        }
 
         if (!wide_check.empty()) {  // every position of each passage through the small steps and through one prompt chunk
             std::ifstream f(wide_check);

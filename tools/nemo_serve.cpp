@@ -361,6 +361,8 @@ int main(int argc, char** argv) {
             else if (a == "--mtp") opt.mtp = std::stoi(next()), so.mtp_min_coverage = 0;
             else if (a == "--served-name") name = next();
             else if (a == "--no-prefix-cache") so.prefix_cache = false;
+            else if (a == "--voice-url") so.voice_url = next();
+            else if (a == "--voice-share") so.voice_share = std::stod(next());
             else if (a == "--prefix-cache-gb") so.prefix_gb = std::stod(next());
             else if (a == "--max-prefills") so.max_prefills = std::stoi(next());
             else if (a == "--prefill-budget") so.chunk_busy = std::stoi(next());

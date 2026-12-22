@@ -29,6 +29,7 @@
 
 #include "engine/engine.hpp"
 #include "serve/prefix_cache.hpp"
+#include "serve/voice_watch.hpp"
 #include "vision/image.hpp"
 
 namespace nemo {
@@ -67,6 +68,9 @@ struct GenRequest {
 };
 
 struct SchedOptions {
+    std::string voice_url;              // two-card engine: hold back while this speech service is speaking (see voice_watch.hpp)
+    double voice_share = 0.0;           // share of the time to keep writing meanwhile (0 = stop until it is silent)
+    double voice_max_s = 30.0;          // never hold one step longer than this
     int chunk_idle = 1024;              // prefill token budget per micro-batch when nothing decodes
     int chunk_busy = 0;                 // prefill token budget per micro-batch while sessions decode; 0 = auto (512
                                         // at full expert coverage, else the engine chunk: misses stream per chunk)
@@ -161,7 +165,9 @@ private:
     int32_t pick_from(Req& r, std::vector<std::pair<int32_t, float>>& cand, int32_t greedy);
     bool prefill_images(Req& r);
     bool step();
-    bool step_tp();  // one scheduling step; false when idle
+    bool step_tp();
+    std::unique_ptr<VoiceWatch> voice_;
+    double voice_held_ms_ = 0;  // this request  // one scheduling step; false when idle
     Req* spec_candidate();
     void spec_step(Req& r);
     bool spec2_ok() const;                 // exactly two sessions decode, nothing else to do
